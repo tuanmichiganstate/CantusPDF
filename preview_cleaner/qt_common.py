@@ -3,8 +3,35 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal, Qt
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QMessageBox, QFileDialog
+from PySide6.QtWidgets import QMessageBox, QFileDialog, QInputDialog, QLineEdit
 from .assembly_jobs import AssemblyJob
+
+
+def confirm_prepare(parent, pending, mixed):
+    box = QMessageBox(parent)
+    box.setWindowTitle('Encrypted PDF · Cantus PDF')
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    if len(pending) == 1:
+        box.setText(f'Use Prepare for this encrypted PDF?\n{Path(next(iter(pending))).name}')
+    else:
+        box.setText(f'Use Prepare for {len(pending)} encrypted PDFs?')
+    box.setInformativeText(
+        'Continue only if you have permission. Prepare makes temporary working copies without '
+        'encryption, passwords or permission restrictions. Originals and text overlays stay intact. '
+        'Saved projects and exports may contain unencrypted content.')
+    box.setDetailedText('\n'.join(pending))
+    prepare = box.addButton('Prepare copies', QMessageBox.ButtonRole.AcceptRole)
+    skip = box.addButton('Skip encrypted', QMessageBox.ButtonRole.ActionRole) if mixed else None
+    box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+    box.exec()
+    clicked = box.clickedButton()
+    box.deleteLater()
+    if clicked is prepare:
+        return 'prepare'
+    if skip is not None and clicked is skip:
+        return 'skip'
+    return 'cancel'
 
 
 class JobRunner(QObject):
@@ -17,6 +44,7 @@ class JobRunner(QObject):
         self.shell, self.job, self.callback, self.event_callback = shell, None, None, None
         self.cleanup = self.on_cancel = None
         self.operation = ''
+        self.pending_import = None
         self.timer = QTimer(self)
         self.timer.setInterval(40)
         self.timer.timeout.connect(self.poll)
@@ -39,7 +67,9 @@ class JobRunner(QObject):
             return False
         try:
             self.operation = options['operation']
-            self.job = AssemblyJob(options)
+            check = self.operation in ('inspect', 'library_import') and not options.get('snapshot')
+            self.job = AssemblyJob(dict(options, check_encryption=True) if check else options)
+            self.pending_import = options if check else None
             self.callback, self.event_callback = callback, events
             self.cleanup, self.on_cancel = cleanup, on_cancel
             self.timer.start()
@@ -48,6 +78,41 @@ class JobRunner(QObject):
         except Exception as exc:
             self.failure.emit(str(exc))
             return False
+
+    def resume_import(self, job, pending):
+        # Hold the processing slot across nested dialogs. Cancellation or shutdown
+        # can retire the request while a password prompt is still visible.
+        self.timer.stop()
+        options, self.pending_import = self.pending_import, None
+
+        def stop():
+            self.cancel()
+            if self in self.shell.runners and self.job is None:
+                self.progress.emit('Import cancelled.')
+
+        remaining = [p for p in options['paths'] if p not in pending]
+        choice = confirm_prepare(self.parent(), pending, bool(remaining))
+        if self.job is not job:
+            return
+        if choice not in ('prepare', 'skip'):
+            return stop()
+        approvals = {}
+        if choice == 'prepare':
+            for path, info in pending.items():
+                password = ''
+                if info['needs_password']:
+                    password, ok = QInputDialog.getText(self.parent(), 'PDF password',
+                        'Opening password for ' + Path(path).name, QLineEdit.EchoMode.Password)
+                    if self.job is not job:
+                        return
+                    if not ok:
+                        return stop()
+                approvals[path] = dict(hash=info['hash'], password=password)
+        # Only this worker's stdin receives passwords. Keep callbacks and cleanup
+        # from the original request, including its private import directory.
+        paths = options['paths'] if approvals else remaining
+        self.job = AssemblyJob(dict(options, paths=paths, approvals=approvals))
+        self.timer.start()
 
     def poll(self):
         job = self.job
@@ -61,6 +126,10 @@ class JobRunner(QObject):
                 if message[0] == 'progress':
                     self.progress.emit(f'{message[1]} · {message[2]} / {message[3]}')
                 elif message[0] == 'done':
+                    if self.pending_import is not None and message[1].get('prepare_required'):
+                        self.resume_import(job, message[1]['prepare_required'])
+                        return
+                    self.pending_import = None
                     callback, cleanup = self.callback, self.cleanup
                     self.callback = self.event_callback = self.cleanup = self.on_cancel = None
                     self.job = None
@@ -88,6 +157,7 @@ class JobRunner(QObject):
 
     def cancel(self):
         self.timer.stop()
+        self.pending_import = None
         cleanup, on_cancel = self.cleanup, self.on_cancel
         self.callback = self.event_callback = self.cleanup = self.on_cancel = None
         outputs = []

@@ -1745,6 +1745,163 @@ def protected_score(score, tmp_path):
     return protected
 
 
+@pytest.fixture
+def restricted_score(tmp_path):
+    path = tmp_path / 'restricted.pdf'
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((100, 400), 'Preview', fontsize=72,
+                         morph=(pymupdf.Point(100, 400), pymupdf.Matrix(45)))
+        doc.save(path, encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw='owner', permissions=0)
+    return path
+
+
+def test_prepare_import_dialog_defaults_to_cancel(window, restricted_score, score):
+    from PySide6.QtCore import QTimer
+    shell, app, errors = window
+    join = shell.open_tool('join')
+    prompts = []
+    def respond():
+        box = app.activeModalWidget()
+        if isinstance(box, QMessageBox):
+            prompts.append((box.defaultButton() == box.button(QMessageBox.StandardButton.Cancel),
+                            box.detailedText(), box.informativeText(), box.text()))
+            box.defaultButton().click()
+    timer = QTimer(join)
+    timer.timeout.connect(respond)
+    timer.start(20)
+    try:
+        join.add_paths([str(score), str(restricted_score)])
+        settle(shell, app)
+    finally:
+        timer.stop()
+    assert len(prompts) == 1 and prompts[0][:2] == (True, str(restricted_score.resolve()))
+    assert 'permission' in prompts[0][2] and 'unencrypted' in prompts[0][2]
+    assert 'encrypted PDF' in prompts[0][3]
+    assert not join.rows and not errors and not list(Path(join.copies.name).iterdir())
+
+
+def test_prepare_import_printable_password_pdf(window, score, tmp_path, monkeypatch):
+    from preview_cleaner.core import clean
+    shell, app, errors = window
+    path = tmp_path / 'printable.pdf'
+    with pymupdf.open(score) as doc:
+        doc.save(path, encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw='owner', user_pw='secret',
+                 permissions=pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_PRINT_HQ)
+    original = path.read_bytes()
+    result = clean(original, password='secret', remove_overlays=False)
+    assert result.report['encryption_and_permissions_preserved'] and result.pdf_bytes == original
+    monkeypatch.setattr('preview_cleaner.qt_common.confirm_prepare', lambda *_: 'prepare')
+    monkeypatch.setattr('preview_cleaner.qt_common.QInputDialog.getText', lambda *_: ('secret', True))
+    notes = shell.music_for('practice')
+    notes.add_paths([str(path)])
+    settle(shell, app)
+    assert notes.track()['source_name'] == path.name
+    assert path.read_bytes() == original and not errors
+
+
+@pytest.mark.parametrize('tool', ['join', 'split', 'practice', 'service'])
+def test_prepare_in_place_import(window, score, restricted_score, protected_score, tmp_path, monkeypatch, tool):
+    shell, app, errors = window
+    calls = []
+    def approve(parent, pending, mixed):
+        calls.append((list(pending), mixed))
+        return 'prepare'
+
+    monkeypatch.setattr('preview_cleaner.qt_common.confirm_prepare', approve)
+    monkeypatch.setattr('preview_cleaner.qt_common.QInputDialog.getText', lambda *_: ('secret', True))
+    multiple = tool in ('join', 'service')
+    paths = [restricted_score, score, protected_score] if multiple else [restricted_score]
+    original = [p.read_bytes() for p in paths]
+    workspace = shell.open_tool(tool) if tool in ('join', 'split') else shell.music_for(tool)
+    workspace.add_paths([str(p) for p in paths])
+    settle(shell, app)
+    assert calls == [([str(p.resolve()) for p in paths if p != score], multiple)]
+    assert not errors
+    if tool in ('join', 'split'):
+        assert [Path(row['path']).name for row in workspace.rows] == [p.name for p in paths]
+        assert 'secret' not in str(workspace.rows)
+        folder = Path(workspace.copies.name)
+        assert len(list(folder.glob('*.pdf'))) == len(calls[0][0])
+        dest = tmp_path / 'joined.pdf' if multiple else tmp_path
+        workspace.export(dest)
+        settle(shell, app)
+        with pymupdf.open(workspace.saved_paths[0]) as doc:
+            assert len(doc) == (7 if multiple else 1)
+            assert 'Preview' in doc[0].get_text()
+        if multiple:
+            workspace.list.setCurrentRow(0)
+            workspace.remove()
+            assert len(list(folder.glob('*.pdf'))) == 1
+            workspace.close()
+        else:
+            workspace.organize()
+            settle(shell, app)
+            assert shell.music['practice'].track()['source_name'] == restricted_score.name
+            assert len(calls) == 1
+        assert not folder.exists()
+    else:
+        tracks = workspace.model['tracks']
+        assert [track['source_name'] for track in tracks] == [p.name for p in paths]
+        assert 'secret' not in str(workspace.model)
+        with pymupdf.open(Path(workspace.session) / (tracks[0]['asset'] + '.pdf')) as doc:
+            assert 'Preview' in doc[0].get_text() and not doc.metadata['encryption']
+        assert not list(Path(workspace.session).glob('import-*'))
+    assert not errors and original == [p.read_bytes() for p in paths]
+
+
+@pytest.mark.parametrize('choice', ['skip', 'cancel'])
+def test_prepare_import_can_skip_or_cancel(window, score, protected_score, monkeypatch, choice):
+    shell, app, errors = window
+    monkeypatch.setattr('preview_cleaner.qt_common.confirm_prepare', lambda *_: choice)
+    monkeypatch.setattr('preview_cleaner.qt_common.QInputDialog.getText', lambda *_: pytest.fail('password'))
+    service = shell.music_for('service')
+    service.add_paths([str(protected_score), str(score)])
+    settle(shell, app)
+    names = [t['source_name'] for t in service.model['tracks']]
+    assert names == ([score.name] if choice == 'skip' else [])
+    assert not errors and not list(Path(service.session).glob('import-*'))
+
+
+@pytest.mark.parametrize('case', ['wrong', 'cancel', 'stale', 'changed'])
+def test_prepare_import_failure_keeps_split_plan(window, score, protected_score, monkeypatch, case):
+    shell, app, errors = window
+    split = shell.open_tool('split')
+    split.add_paths([str(score)])
+    settle(shell, app)
+    before = split.export_request()
+    monkeypatch.setattr('preview_cleaner.qt_common.confirm_prepare', lambda *_: 'prepare')
+    def answer(*_):
+        if case == 'stale':
+            split.cancel()
+        if case == 'changed':
+            protected_score.write_bytes(score.read_bytes())
+        return ('wrong' if case == 'wrong' else 'secret', case != 'cancel')
+    monkeypatch.setattr('preview_cleaner.qt_common.QInputDialog.getText', answer)
+    split.add_paths([str(protected_score)])
+    settle(shell, app)
+    assert split.export_request() == before
+    assert not list(Path(split.copies.name).iterdir())
+    if case in ('wrong', 'changed'):
+        assert ('password' if case == 'wrong' else 'changed') in errors[-1].lower()
+    else:
+        assert not errors
+
+
+@pytest.mark.parametrize('replace_original', [False, True])
+def test_prepare_import_rechecks_both_files(window, score, restricted_score, tmp_path, monkeypatch, replace_original):
+    shell, app, errors = window
+    monkeypatch.setattr('preview_cleaner.qt_common.confirm_prepare', lambda *_: 'prepare')
+    split = shell.open_tool('split')
+    split.add_paths([str(restricted_score)])
+    settle(shell, app)
+    path = restricted_score if replace_original else Path(split.rows[0]['snapshot']['path'])
+    path.write_bytes(score.read_bytes())
+    split.export(tmp_path)
+    settle(shell, app)
+    assert 'changed' in errors[-1].lower() and not split.saved_paths
+
+
 @pytest.mark.parametrize('answer,status', [(('', False), 'Skipped'), (('wrong', True), 'Failed')])
 def test_batch_password_problem_does_not_stop_later_files(
         window, score, protected_score, tmp_path, monkeypatch, answer, status):

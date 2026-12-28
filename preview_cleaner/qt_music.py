@@ -703,7 +703,7 @@ class MusicWorkspace(QWidget):
             return
         self.add_paths(paths)
 
-    def add_paths(self, paths, confirmed=False, *, expected_hash=None, on_imported=None):
+    def add_paths(self, paths, confirmed=False, *, expected_hash=None, snapshot=None, on_imported=None):
         if not paths or not self.can_edit(): return
         if expected_hash is None and len(paths)==1 and Path(paths[0]).suffix.lower()=='.pcset':
             self.open_project(paths[0]); return
@@ -711,7 +711,8 @@ class MusicWorkspace(QWidget):
             self.failure('PDF notes opens one file. Use Service collection for multiple files.'); return
         practice = self.kind == 'practice'
         if practice and not confirmed and (self.model['tracks'] or self.editing or self.dirty):
-            self.guard(lambda: self.add_paths(paths, True, expected_hash=expected_hash, on_imported=on_imported))
+            self.guard(lambda: self.add_paths(paths, True, expected_hash=expected_hash,
+                                              snapshot=snapshot, on_imported=on_imported))
             return
         if not practice and not self.commit():
             return
@@ -744,7 +745,7 @@ class MusicWorkspace(QWidget):
                     on_imported()
             if result['errors']: self.failure('\n'.join(result['errors']))
         self.import_files('library_import', receive, paths=list(map(str,paths)), current_model=base,
-                          expected_hash=expected_hash, existing_session=self.session)
+                          expected_hash=expected_hash, snapshot=snapshot, existing_session=self.session)
 
     def guard(self, action, *, after_save=None):
         if not self.can_edit():

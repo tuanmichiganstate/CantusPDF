@@ -1,5 +1,6 @@
 """Native Qt batch export and independent Join / Split workspaces."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import base64
 import unicodedata
 
@@ -21,6 +22,7 @@ class PageTools(QDialog):
     def __init__(self,shell,mode):
         super().__init__(shell)
         self.shell,self.mode=shell,mode;self.rows=[]
+        self.copies = TemporaryDirectory(prefix='cantus-pages-')
         self.setWindowTitle(('Join PDFs' if mode=='join' else 'Split PDF')+' — Cantus PDF')
         self.resize(980,660);self.setMinimumSize(800,560)
         self.runner=JobRunner(shell,self)
@@ -114,10 +116,13 @@ class PageTools(QDialog):
             elif self.mode == 'join':
                 self.select(self.list.currentRow())
 
-        self.start_task(dict(operation='inspect', paths=pending), finished, event)
+        self.start_task(dict(operation='inspect', paths=pending, snapshot_dir=self.copies.name), finished, event)
 
     def append_item(self, row):
-        item = QListWidgetItem(Path(row['path']).name + '\n' + (row.get('error') or count_label(row['pages'])))
+        detail = row.get('error') or count_label(row['pages'])
+        if row.get('snapshot'):
+            detail += ' · Prepared copy'
+        item = QListWidgetItem(Path(row['path']).name + '\n' + detail)
         item.setData(Qt.ItemDataRole.UserRole, row['path'])
         self.list.addItem(item)
 
@@ -180,7 +185,7 @@ class PageTools(QDialog):
                     self.accept()
 
             self.shell.music_for('practice').add_paths(
-                [row['path']], expected_hash=row['hash'], on_imported=imported)
+                [row['path']], expected_hash=row['hash'], snapshot=row.get('snapshot'), on_imported=imported)
 
     def change_split_mode(self, mode):
         # A part size of 2 must not turn into a request to export only page 2.
@@ -205,7 +210,7 @@ class PageTools(QDialog):
         except Exception as exc:self.plan.setPlainText(str(exc))
 
     def export_request(self):
-        sources = [dict(path=row['path'], hash=row.get('hash')) for row in self.rows]
+        sources = [dict(path=row['path'], hash=row.get('hash'), snapshot=row.get('snapshot')) for row in self.rows]
         options = dict(operation=self.mode, sources=sources)
         if self.mode == 'split':
             options.update(mode=self.active_mode, value=self.value.text())
@@ -253,6 +258,14 @@ class PageTools(QDialog):
 
     def update_controls(self):
         busy=self.runner.job is not None;self.list.setEnabled(not busy);self.cancel_button.setVisible(busy)
+        if not busy:
+            retained = {row['snapshot']['path'] for row in self.rows if row.get('snapshot')}
+            for path in Path(self.copies.name).glob('*.pdf'):
+                if str(path) not in retained:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass  # Retry when the private workspace closes.
         self.add_button.setEnabled(not busy)
         if self.mode == 'split':
             self.split_mode.setEnabled(not busy)
@@ -283,6 +296,7 @@ class PageTools(QDialog):
     def cleanup(self,*_):
         self.list.drops.cancel()
         self.runner.shutdown()
+        self.copies.cleanup()
 
     def reject(self):
         job = self.runner.job

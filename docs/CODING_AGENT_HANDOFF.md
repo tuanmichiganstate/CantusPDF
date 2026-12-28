@@ -52,11 +52,19 @@ The UI uses PySide6 Essentials. `qt_app.py` owns persistent workspace tabs, shar
 - Keep the expanded viewer's printable option in sync with verification.
   Detach the viewer before replacing or closing its document. Keep the
   vertical offset when comparing the same page in Fit width mode.
-- Join and Split reject encrypted, signed and unsupported structures. Verify
-  input hashes, page order, geometry, text and rendered content before export.
+- Keep encrypted PDFs out of direct assembly and music processing. The desktop
+  import prompt authorizes Prepare for the selected source hashes only. Reuse
+  clean with overlay removal disabled, require opening passwords where needed,
+  and validate the resulting copies with the usual source checks. Keep passwords
+  on stdin and out of rows, assets and reports. Check original and temporary
+  copy hashes on export and Notes handoff. Reject signed or unsupported PDFs.
+  Verify input hashes, page order, geometry, text and rendered content before export.
   The 100 MB and 300-page limits apply per file and to the combined Join input.
-  Accept only a bare empty field list as an inert AcroForm placeholder.
+  Inert AcroForm placeholders require an empty field list and may contain
+  only default appearance (/DA) and resources (/DR) alongside it.
   Keep the independent page widget and signature checks for all sources.
+  Preserve page transparency groups and their color spaces when copying
+  pages. Keep the pixel comparison exact for both assembly and music exports.
 - Keep the previous Split plan until a replacement passes inspection. Store part
   size and custom ranges separately. Recheck source order, hashes and split
   options after the destination dialog. A pending drop must be inspected before

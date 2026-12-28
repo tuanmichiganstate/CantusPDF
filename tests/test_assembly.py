@@ -52,6 +52,42 @@ def execute(tmp_path, operation, rows, **kwargs):
     return run_request(dict(operation=operation, sources=rows, destination=str(destination), **kwargs), root, lambda _: None)
 
 
+def test_join_and_split_preserve_transparency_groups_and_shared_color_space(tmp_path):
+    path = tmp_path / 'Transparency.pdf'
+    with pymupdf.open() as doc:
+        space = doc.get_new_xref()
+        doc.update_object(space, '[/CalGray << /WhitePoint [0.9505 1 1.089] >>]')
+        group = f'<< /S /Transparency /CS {space} 0 R /I true >>'
+        ref = doc.get_new_xref()
+        doc.update_object(ref, group)
+        for value in (group, f'{ref} 0 R'):
+            page = doc.new_page()
+            page.draw_rect((40, 40, 90, 90), fill=(1, 0, 0))
+            doc.xref_set_key(page.xref, 'Group', value)
+        doc.save(path)
+
+    def color_space(doc, index):
+        page = doc[index]
+        assert doc.xref_get_key(page.xref, 'Group/S') == ('name', '/Transparency')
+        assert doc.xref_get_key(page.xref, 'Group/I') == ('bool', 'true')
+        kind, value = doc.xref_get_key(page.xref, 'Group/CS')
+        assert kind == 'xref'
+        assert '/CalGray' in doc.xref_object(int(value.split()[0]))
+        return value
+
+    row = inspect(path)
+    other = source(tmp_path / 'Other.pdf', pages=1)
+    joined = execute(tmp_path, 'join', [other, row])
+    with pymupdf.open(joined['outputs'][0]) as doc:
+        assert doc.xref_get_key(doc[0].xref, 'Group')[0] == 'null'
+        assert color_space(doc, 1) == color_space(doc, 2)
+    parts = execute(tmp_path, 'split', [row], mode='Every page')
+    assert len(parts['outputs']) == 2
+    for part in parts['outputs']:
+        with pymupdf.open(part) as doc:
+            color_space(doc, 0)
+
+
 def test_join_keeps_order_content_annotations_labels_bookmarks_and_originals(tmp_path):
     a = source(tmp_path / 'Thử nghiệm.pdf', 'First')
     b = source(tmp_path / 'Second.pdf', 'Second', 2)
@@ -309,19 +345,23 @@ def test_encrypted_inputs_blocked_even_without_opening_password(tmp_path, passwo
         inspect(path)
 
 
-@pytest.mark.parametrize('storage', ['direct', 'form_reference', 'fields_reference'])
+@pytest.mark.parametrize('storage', ['direct', 'form_reference', 'fields_reference', 'defaults'])
 def test_empty_acroform_allows_split_and_join(tmp_path, storage):
     path = tmp_path / 'Empty form.pdf'
     with pymupdf.open() as doc:
         for text in ('First', 'Second'):
             doc.new_page().insert_text((50, 60), text)
         fields = '[]'
-        if storage == 'fields_reference':
+        if storage in ('fields_reference', 'defaults'):
             ref = doc.get_new_xref()
             doc.update_object(ref, fields)
             fields = f'{ref} 0 R'
-        form = f'<< /Fields {fields} >>'
-        if storage == 'form_reference':
+        defaults = ''
+        if storage == 'defaults':
+            defaults = ('/DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv '
+                        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>')
+        form = f'<< /Fields {fields} {defaults} >>'
+        if storage in ('form_reference', 'defaults'):
             ref = doc.get_new_xref()
             doc.update_object(ref, form)
             form = f'{ref} 0 R'
@@ -341,6 +381,10 @@ def test_empty_acroform_allows_split_and_join(tmp_path, storage):
 
 @pytest.mark.parametrize('form', [
     '<< /Fields [] /XFA (data) >>',
+    '<< /Fields [] /DA () /DR << >> /XFA (data) >>',
+    '<< /Fields [] /DA 42 >>',
+    '<< /Fields [] /DR (invalid) >>',
+    '<< /DA () /DR << >> >>',
     '<< /Fields [<< /FT /Tx /T (hidden) >>] >>',
     '<< /Fields () >>',
     '<< /Fields [] /SigFlags 3 >>',

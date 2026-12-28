@@ -16,7 +16,13 @@ def run(folder):
                 options = json.load(request)
             from .core import clean, json_bytes, read_pdf
             operation = options.get('operation', '')
-            if operation.startswith('library_'):
+            pending = None
+            if operation in ('inspect', 'library_import') and options.get('check_encryption'):
+                from .import_prepare import protected_inputs
+                pending = protected_inputs(options, send)
+            if pending:
+                report = dict(prepare_required=pending, outputs=[])
+            elif operation.startswith('library_'):
                 from .music_library import run_library
                 report = run_library(options, root, send)
             elif operation in ('inspect', 'join', 'split'):

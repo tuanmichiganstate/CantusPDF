@@ -247,10 +247,22 @@ If you cancel the transfer or the source has changed, the tool keeps your list
 and selection so you can try again.
 
 Music imports and Join/Split accept a PDF with an empty form placeholder
-(`/AcroForm` containing only `/Fields []`) if no page has a form widget.
-Interactive forms, XFA, signed and encrypted PDFs remain unsupported.
-These tools never clean overlays or unlock PDFs automatically. Use
-Prepare first when needed. Page content remains vector except deliberately resized
+(`/Fields []` with optional default appearance `/DA` and resources `/DR`
+in `/AcroForm`) if no page has a form widget.
+Interactive forms, XFA and signed PDFs remain unsupported.
+
+When you add encrypted PDFs to PDF notes, Service collection, Join or Split,
+review the list in the prompt. Choose **Prepare copies** only if you have
+permission to use unencrypted copies. Enter the opening password if prompted.
+For a mixed selection, **Skip encrypted** imports just the other files.
+**Cancel** stops the new import and keeps your existing work.
+
+Prepare keeps text overlays and leaves the originals unchanged. Working copies
+have no encryption, opening password or PDF permission restrictions. Join and
+Split discard them on removal or close. Music projects keep copies while in use,
+including undo history. Saved projects and exported PDFs can contain unencrypted
+content. Use the Prepare tab separately to remove supported overlays.
+Page content remains vector except deliberately resized
 images or rendered annotation appearances. Processing stays local.
 
 ## Development and releases

@@ -19,6 +19,7 @@ from .assembly import (digest, insert_pages, mapped_labels, mapped_toc, open_sou
                        read_labels, set_bookmarks, set_labels, source_bookmarks, staged_output,
                        verify_labels, verify_pages)
 from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES, json_bytes, read_limited
+from .import_prepare import import_snapshot
 from .pdf_layout import (valid_crop, validate_edits, export_options, apply_geometry, layout_plan,
                          add_front_matter, add_contents_links, add_page_numbers, verify_navigation,
                          prepare_comment_icons)
@@ -265,8 +266,8 @@ def store_asset(session, data, expected=None):
     return path
 
 
-def import_pdf(path, session, expected=None):
-    doc, data = open_source(path, expected)
+def import_pdf(path, session, expected=None, *, snapshot=None):
+    doc, data = open_source(path, expected, snapshot=snapshot)
     with doc:
         notes, edits = extract_notes(doc)
         if notes:
@@ -546,7 +547,8 @@ def run_library(options, root, send):
                 if expected is None and Path(path).suffix.lower() in ('.png', '.jpg', '.jpeg'):
                     tracks.append(import_image(path, session))
                 else:
-                    tracks.append(import_pdf(path, session, expected))
+                    snapshot = import_snapshot(path, options, root, send)
+                    tracks.append(import_pdf(path, session, expected, snapshot=snapshot))
             except Exception as exc:
                 errors.append(f'{Path(path).name}: {exc}')
             send(['progress', 'Copying PDFs', i + 1, len(options['paths'])])

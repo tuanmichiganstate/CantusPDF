@@ -328,13 +328,20 @@ def analyze(data: bytes, target: str = "Preview", password: str = "") -> dict[st
         }
 
 
+def encrypted(doc: pymupdf.Document) -> bool:
+    # A PDF with an empty opening password may already be authenticated.
+    return bool(doc.needs_pass or doc.metadata.get('encryption')
+                or doc.xref_get_key(-1, 'Encrypt')[0] != 'null')
+
+
 def clean(data: bytes, target: str = "Preview", password: str = "", *,
-          remove_overlays: bool = True,
+          remove_overlays: bool = True, for_import: bool = False,
           progress: Callable[[str, int, int], None] | None = None) -> Result:
     """Create a printable copy, optionally removing supported text overlays.
 
     Print-restricted inputs are decrypted in the copy. This also removes their
-    opening password and other permission restrictions. Originals stay intact.
+    opening password and other permission restrictions. An approved import also
+    needs a plaintext working copy of an already-printable encrypted source.
     """
     target = validate_target(target) if remove_overlays else "Preview"
     rows: list[PageResult] = []
@@ -345,7 +352,7 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
         original_permissions = doc.permissions
         original_encryption = doc.metadata.get("encryption")
         printing_was_allowed = printing_allowed(doc)
-        security_removed = not printing_was_allowed
+        security_removed = not printing_was_allowed or (for_import and encrypted(doc))
         original_geometry = [(tuple(p.mediabox), tuple(p.cropbox), p.rotation) for p in doc]
         for index in range(len(doc)):
             if progress:

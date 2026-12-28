@@ -1,4 +1,4 @@
-"""Independent, loss-conscious page assembly. Never calls the cleaning pipeline."""
+"""Loss-conscious assembly of verified PDF sources and approved working copies."""
 from __future__ import annotations
 
 import base64
@@ -14,7 +14,8 @@ import pymupdf
 from pypdf import PdfReader
 from pypdf.generic import ByteStringObject, TextStringObject
 
-from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES, _signed, read_pdf, sha256 as digest
+from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES, _signed, encrypted, sha256 as digest
+from .import_prepare import checked_bytes, import_snapshot
 from .pdf_layout import at_origin, origin_view
 
 
@@ -22,21 +23,27 @@ def _empty_acroform(data):
     """Some PDF writers leave an empty field list even on ordinary pages."""
     with PdfReader(io.BytesIO(data)) as reader:
         form = reader.trailer['/Root']['/AcroForm']
-        # Only accept the bare placeholder. XFA and other form data may be
-        # meaningful even without fields. Page widgets are checked separately.
-        return isinstance(form, dict) and form.keys() == {'/Fields'} and form['/Fields'] == []
+        # Default appearance and resources alone do not create fields.
+        # XFA can carry data without fields. Check page widgets separately.
+        return (isinstance(form, dict)
+                and form.keys() <= {'/Fields', '/DA', '/DR'}
+                and '/Fields' in form and form['/Fields'] == []
+                and ('/DA' not in form or isinstance(form['/DA'], (TextStringObject, ByteStringObject)))
+                and ('/DR' not in form or isinstance(form['/DR'], dict)))
 
 
-def open_source(path, expected=None):
-    data = read_pdf(path)
-    if expected is not None and digest(data) != expected:
-        raise CleanerError("Source changed. Remove it and add it again before exporting.")
+def open_source(path, expected=None, *, snapshot=None):
+    if snapshot:
+        if expected is not None and expected != snapshot['source_hash']:
+            raise CleanerError('Source changed. Add it again before exporting.')
+        checked_bytes(path, snapshot['source_hash'])
+        path, expected = snapshot['path'], snapshot['hash']
+    data = checked_bytes(path, expected)
     doc = pymupdf.open(stream=data, filetype='pdf')
     try:
         if not doc.is_pdf:
             raise CleanerError("Not a PDF document.")
-        # An empty user password can authenticate automatically. Check /Encrypt too.
-        if doc.needs_pass or doc.metadata.get('encryption') or doc.xref_get_key(-1, 'Encrypt')[0] != 'null':
+        if encrypted(doc):
             raise CleanerError("Encrypted PDFs are not supported by Join / Split.")
         if not 0 < len(doc) <= MAX_PAGES:
             raise CleanerError(f"Accepts 1–{MAX_PAGES} pages per source.")
@@ -71,11 +78,14 @@ def thumbnail(page):
     return base64.b64encode(page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes('png')).decode()
 
 
-def inspect(path):
-    with_source, data = open_source(path)
+def inspect(path, *, snapshot=None):
+    with_source, data = open_source(path, snapshot=snapshot)
     with with_source as doc:
-        return dict(path=str(Path(path).resolve()), hash=digest(data), bytes=len(data),
-                    pages=len(doc), thumbnail=thumbnail(doc[0]))
+        row = dict(path=str(Path(path).resolve()), hash=digest(data), bytes=len(data),
+                   pages=len(doc), thumbnail=thumbnail(doc[0]))
+        if snapshot:
+            row.update(hash=snapshot['source_hash'], snapshot=snapshot)
+        return row
 
 
 def split_ranges(pages, mode, value=''):
@@ -186,10 +196,24 @@ def _bounds(link):
     return tuple(round(value, 2) for value in link['from'])
 
 
+def _copy_page_groups(result, source, first, last, offset):
+    """insert_pdf omits /Group, which can change the page's blending color space."""
+    src = pymupdf.mupdf.pdf_document_from_fz_document(source.this)
+    dst = pymupdf.mupdf.pdf_document_from_fz_document(result.this)
+    # Copy nested references into the destination, sharing profiles across pages.
+    graft = dst.pdf_new_graft_map()
+    for index in range(first, last + 1):
+        group = src.pdf_lookup_page_obj(index).pdf_dict_gets('Group')
+        if not group.pdf_is_null():
+            page = dst.pdf_lookup_page_obj(offset + index - first)
+            page.pdf_dict_puts('Group', graft.pdf_graft_mapped_object(group))
+
+
 def insert_pages(result, source, first, last):
     """Copy pages, remapping local destinations without changing their view."""
     offset = len(result)
     result.insert_pdf(source, from_page=first, to_page=last, links=True, annots=True)
+    _copy_page_groups(result, source, first, last, offset)
     for index in range(first, last + 1):
         views = defaultdict(deque)
         for link in source[index].get_links():
@@ -443,7 +467,7 @@ def run_request(options, root, send):
     if operation == 'inspect':
         for index, path in enumerate(options['paths']):
             try:
-                info = inspect(path)
+                info = inspect(path, snapshot=import_snapshot(path, options, root, send))
             except Exception as exc:
                 info = dict(path=path, error=str(exc))
             send(['inspected', info])
@@ -453,7 +477,7 @@ def run_request(options, root, send):
     total_bytes = 0
     try:
         for row in rows:
-            doc, data = open_source(row['path'], row['hash'])
+            doc, data = open_source(row['path'], row['hash'], snapshot=row.get('snapshot'))
             docs.append(doc)
             total_bytes += len(data)
             if operation == 'join' and (total_bytes > MAX_FILE_BYTES or sum(len(d) for d in docs) > MAX_PAGES):
