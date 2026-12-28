@@ -24,10 +24,13 @@ class PageTools(QDialog):
         self.runner=JobRunner(shell,self)
         self.runner.failure.connect(self.failure)
         self.runner.progress.connect(lambda text:self.status.setText(text))
-        root=QVBoxLayout(self);root.addWidget(label('Join PDFs' if mode=='join' else 'Split PDF','title'))
-        hint=label('Page content stays vector. Encrypted, signed and unsupported PDFs are rejected. Originals stay unchanged.','muted');hint.setWordWrap(True);root.addWidget(hint)
+        root=QVBoxLayout(self)
         bar=QHBoxLayout()
-        for text,cb in [('Add PDFs…',self.choose),('Remove',self.remove),('↑',lambda:self.move(-1)),('↓',lambda:self.move(1)),('Organize / crop…',self.organize)]:bar.addWidget(button(text,cb))
+        self.file_controls=[]
+        for text,cb in [('Add PDFs…',self.choose),('Remove',self.remove),('↑',lambda:self.move(-1)),('↓',lambda:self.move(1)),('Organize / crop…',self.organize)]:
+            if mode=='split' and text in ('↑','↓'):continue
+            control=button(text,cb);bar.addWidget(control)
+            if text!='Add PDFs…':self.file_controls.append(control)
         bar.addStretch();root.addLayout(bar)
         content=QHBoxLayout();self.list=SongList();self.list.currentRowChanged.connect(self.select)
         self.list.files.connect(self.add_paths);self.list.reordered.connect(self.reorder);content.addWidget(self.list,1)
@@ -44,6 +47,7 @@ class PageTools(QDialog):
         self.cancel_button=button('Cancel task',self.cancel,'quiet');actions.addWidget(self.cancel_button)
         self.export_button=button('Join and save…' if mode=='join' else 'Split and save…',self.export,'primary');actions.addWidget(self.export_button);root.addLayout(actions)
         self.runner.changed.connect(self.update_controls);self.update_controls()
+        if mode=='split':self.update_plan()
         self.finished.connect(self.cleanup)
 
     def choose(self):
@@ -97,6 +101,9 @@ class PageTools(QDialog):
 
     def update_plan(self,*_):
         self.value.setEnabled(self.split_mode.currentText()!='Every page')
+        self.value.setVisible(self.split_mode.currentText()!='Every page')
+        self.value.setPlaceholderText('Pages per file' if self.split_mode.currentText()=='Every N pages' else 'Example: 1–3; 4–8; 10')
+        self.plan.setVisible(bool(self.rows))
         try:
             if not self.rows or self.rows[0].get('error'):self.plan.setPlainText('Choose a valid PDF.');return
             row=self.rows[0];ranges=split_ranges(row['pages'],self.split_mode.currentText(),self.value.text())
@@ -123,6 +130,9 @@ class PageTools(QDialog):
 
     def update_controls(self):
         busy=self.runner.job is not None;self.list.setEnabled(not busy);self.cancel_button.setVisible(busy)
+        for control in self.file_controls:
+            control.setVisible(bool(self.rows));control.setEnabled(not busy)
+        self.preview.setVisible(bool(self.rows))
         self.export_button.setEnabled(not busy and bool(self.rows))
 
     def cancel(self):
@@ -144,18 +154,20 @@ class PageTools(QDialog):
 class BatchWindow(QDialog):
     def __init__(self,shell,paths=()):
         super().__init__(shell);self.shell=shell;self.rows=[];self.job=None;self.running=False;self.index=0
+        self.setWindowModality(Qt.WindowModality.WindowModal)
         self.setWindowTitle('Batch printable copies — Cantus PDF');self.resize(850,640)
         self.timer=QTimer(self);self.timer.setInterval(50);self.timer.timeout.connect(self.poll)
-        root=QVBoxLayout(self);root.addWidget(label('Prepare a stack of music','title'))
+        root=QVBoxLayout(self)
         self.remove=QCheckBox('Remove text overlay');self.remove.setChecked(shell.prepare.remove.isChecked())
         self.target=QLineEdit(shell.prepare.target.text());options=QHBoxLayout();options.addWidget(self.remove);options.addWidget(self.target,1);root.addLayout(options)
-        disclosure=label('Exports enable high-quality printing. Print-restricted copies lose encryption, opening passwords and other restrictions. Originals and existing output files stay unchanged.','muted');disclosure.setWordWrap(True);root.addWidget(disclosure)
+        disclosure=label('Print-restricted copies lose password protection and restrictions. Originals stay unchanged.','muted');disclosure.setWordWrap(True);root.addWidget(disclosure)
         self.list=SongList();self.list.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly);self.list.files.connect(self.add_paths)
         self.list.currentRowChanged.connect(self.select);root.addWidget(self.list,1)
-        self.details=QPlainTextEdit();self.details.setReadOnly(True);self.details.setMaximumHeight(160);root.addWidget(self.details)
+        self.details=QPlainTextEdit();self.details.setReadOnly(True);self.details.setMaximumHeight(160);self.details.hide();root.addWidget(self.details)
         actions=QHBoxLayout();actions.addWidget(button('Add PDFs…',self.choose));actions.addWidget(button('Clear',self.clear,'quiet'));actions.addWidget(button('PDF / security…',self.metadata,'quiet'))
-        actions.addStretch();self.cancel_button=button('Cancel',self.cancel);actions.addWidget(self.cancel_button)
-        self.export_button=button('Export all…',self.start,'primary');actions.addWidget(self.export_button);root.addLayout(actions)
+        actions.addStretch();self.cancel_button=button('Stop batch',self.cancel);actions.addWidget(self.cancel_button)
+        self.export_button=button('Export all…',self.start,'primary');actions.addWidget(self.export_button)
+        self.close_button=button('Close',self.close,'quiet');actions.addWidget(self.close_button);root.addLayout(actions)
         self.status=label('Ready','muted');self.status.setWordWrap(True);root.addWidget(self.status)
         self.remove.toggled.connect(lambda checked:self.target.setEnabled(checked and not self.running))
         self.add_paths(paths);self.finished.connect(lambda _:self.cancel())
@@ -183,6 +195,7 @@ class BatchWindow(QDialog):
         self.remove.setEnabled(not self.running);self.target.setEnabled(not self.running and self.remove.isChecked())
 
     def select(self,index):
+        self.details.setVisible(0<=index<len(self.rows))
         if 0<=index<len(self.rows):self.details.setPlainText(self.rows[index]['detail'] or self.rows[index]['path'])
 
     def metadata(self):

@@ -34,6 +34,26 @@ def test_basic_removes_only_mark():
         assert len(doc[0].get_drawings()) == 1
 
 
+@pytest.mark.parametrize("remove_overlays", [False, True])
+@pytest.mark.parametrize("fontsize", [12, 72])
+def test_output_does_not_request_layers_panel(remove_overlays, fontsize):
+    with open_pdf(make_pdf(fontsize=fontsize)) as source:
+        layer = source.add_ocg("Music")
+        source[0].insert_text((50, 100), "Layer content", oc=layer)
+        source.set_pagemode("UseOC")
+        data = source.tobytes()
+        before = source[0].get_pixmap().samples
+    result = clean(data, remove_overlays=remove_overlays)
+    with open_pdf(result.pdf_bytes) as output:
+        assert output.pagemode == "UseNone"
+        assert [group["name"] for group in output.get_ocgs().values()] == ["Music"]
+        assert "Layer content" in output[0].get_text()
+        if not remove_overlays or fontsize == 12:
+            assert output[0].get_pixmap().samples == before
+    with open_pdf(data) as original:
+        assert original.pagemode == "UseOC"
+
+
 @pytest.mark.parametrize("show", [b"(PREVIEW) Tj", b"(preview) Tj", b"<50726576696577> Tj", b"(\\120review) Tj", b"[(Pre) 0 (view)] TJ", b"[(Pre) 0.5 (view)] TJ"])
 def test_supported_string_encodings(show):
     result = clean(make_pdf(show))

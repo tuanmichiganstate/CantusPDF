@@ -40,8 +40,8 @@ QPushButton#primary:disabled { background: #dfd9cf; color: #85877d; border-color
 QPushButton#quiet { background: transparent; border: none; padding: 7px 10px; }
 QPushButton#quiet:hover { background: #e8e7dc; }
 QPushButton#active { background: transparent; border: none; border-bottom: 2px solid #994128; border-radius: 0; font-weight: 600; padding: 17px 12px; }
-QLineEdit, QSpinBox, QPlainTextEdit { background: #fffdf8; border: 1px solid #d5d1c5; border-radius: 4px; padding: 7px; selection-background-color: #2e6253; }
-QLineEdit:focus, QSpinBox:focus { border-color: #2e6253; }
+QLineEdit, QAbstractSpinBox, QPlainTextEdit { background: #fffdf8; color: #263f38; border: 1px solid #d5d1c5; border-radius: 4px; padding: 7px; selection-background-color: #2e6253; selection-color: #ffffff; }
+QLineEdit:focus, QAbstractSpinBox:focus { border-color: #2e6253; }
 QCheckBox { spacing: 8px; }
 QCheckBox::indicator { width: 15px; height: 15px; }
 QProgressBar { border: none; background: #e4e2d7; max-height: 4px; }
@@ -161,6 +161,7 @@ class PreviewPane(QFrame):
         for control in (self.zoom_out, self.zoom_in, self.fit_button):
             header.addWidget(control)
             control.setEnabled(False)
+            control.hide()
         layout.addLayout(header)
         self.stack = QStackedWidget()
         layout.addWidget(self.stack, 1)
@@ -169,16 +170,14 @@ class PreviewPane(QFrame):
         content.setContentsMargins(16, 12, 16, 12)
         content.addStretch()
         content.addWidget(Emblem(sacred=original), 0, Qt.AlignmentFlag.AlignHCenter)
-        title = label('Make room for\nthe music.' if original else 'A fresh copy.\nA careful comparison.', 'title')
+        title = label('Open your music' if original else 'Review the result', 'title')
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         content.addWidget(title)
         content.addSpacing(12)
-        subtitle = label('Drop a PDF here to begin.\nYour original stays untouched.' if original else 'Preview your changes, then review\neach page before saving.', 'muted')
+        subtitle = label('Drop a PDF here or use Open PDF above.' if original else 'A printable preview appears automatically.', 'muted')
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         content.addWidget(subtitle)
         content.addSpacing(20)
-        if original:
-            content.addWidget(button('Open a PDF…', self.open_requested.emit, 'primary'), 0, Qt.AlignmentFlag.AlignHCenter)
         content.addStretch()
         self.stack.addWidget(empty)
         self.view = ScoreView()
@@ -187,6 +186,9 @@ class PreviewPane(QFrame):
     def display(self, document, page=0):
         for control in (self.zoom_out, self.zoom_in, self.fit_button):
             control.setEnabled(document is not None)
+            control.setVisible(document is not None)
+        if hasattr(self, 'expand_button'):
+            self.expand_button.setVisible(document is not None)
         self.view.scene().clear()
         if document is None:
             self.stack.setCurrentIndex(0)
@@ -234,7 +236,6 @@ class PrepareWindow(QMainWindow):
         row.addSpacing(22)
         row.addStretch()
         row.addSpacing(14)
-        row.addWidget(button('About', self.about, 'quiet'))
         row.addWidget(button('Open PDF…', self.choose_file))
         self.save_button = button('Save copy…', self.save, 'primary')
         row.addWidget(self.save_button)
@@ -257,21 +258,15 @@ class PrepareWindow(QMainWindow):
         side = QVBoxLayout(side_content)
         side.setContentsMargins(22, 26, 22, 20)
         side.setSpacing(13)
-        side.addWidget(label('THE MUSIC DESK', 'section'))
-        title = label('Preparation', 'title')
-        title.setStyleSheet('font-size: 23px;')
-        side.addWidget(title)
-        side.addWidget(label('Prepare music for the liturgy.', 'muted'))
-        side.addSpacing(20)
         side.addWidget(label('DOCUMENT', 'section'))
         self.file_label = label('No PDF selected')
         self.file_label.setWordWrap(True)
         side.addWidget(self.file_label)
-        self.document_info = label('Open a score to begin.', 'muted')
+        self.document_info = label('', 'muted')
         self.document_info.setWordWrap(True)
         side.addWidget(self.document_info)
         side.addSpacing(20)
-        side.addWidget(label('EXPORT OPTIONS', 'section'))
+        side.addWidget(label('OVERLAY REMOVAL', 'section'))
         self.remove = QCheckBox('Remove text overlay')
         self.remove.setChecked(True)
         side.addWidget(self.remove)
@@ -280,12 +275,11 @@ class PrepareWindow(QMainWindow):
         self.target.setAccessibleName('Overlay text')
         side.addWidget(self.target)
         side.addSpacing(18)
-        side.addWidget(label('PRINTING & SECURITY', 'section'))
-        self.security = label('Originals stay unchanged.\nPrinting is enabled in the new copy.', 'muted')
+        self.security = label('', 'muted')
         self.security.setWordWrap(True)
         side.addWidget(self.security)
         side.addStretch()
-        self.process_button = button('Preview changes', self.process, 'primary')
+        self.process_button = button('Refresh preview', self.process, 'primary')
         actions = QVBoxLayout()
         actions.setContentsMargins(22, 10, 22, 20)
         actions.addWidget(self.process_button)
@@ -298,8 +292,6 @@ class PrepareWindow(QMainWindow):
         center = QVBoxLayout(workspace)
         center.setContentsMargins(24, 24, 24, 16)
         center.setSpacing(14)
-        center.addWidget(label('Your music, ready to share', 'title'))
-        center.addWidget(label('01  Open a PDF     /     02  Preview changes     /     03  Save a copy', 'muted'))
         self.notice = label('', 'notice')
         self.notice.setWordWrap(True)
         self.notice.hide()
@@ -327,7 +319,9 @@ class PrepareWindow(QMainWindow):
         nav.addStretch()
         self.details_button = button('Verification details', self.show_details, 'quiet')
         nav.addWidget(self.details_button)
-        center.addLayout(nav)
+        self.navigation = QWidget()
+        self.navigation.setLayout(nav)
+        center.addWidget(self.navigation)
         body.addWidget(workspace, 1)
         outer.addLayout(body, 1)
         self.progress = QProgressBar()
@@ -336,7 +330,7 @@ class PrepareWindow(QMainWindow):
         outer.addWidget(self.progress)
         footer = QHBoxLayout()
         footer.setContentsMargins(22, 10, 22, 10)
-        self.status = label('Ready · Processing stays on your Mac', 'muted')
+        self.status = label('Original files stay unchanged.', 'muted')
         footer.addWidget(self.status, 1)
         outer.addLayout(footer)
         self.target.textChanged.connect(self.invalidate)
@@ -382,6 +376,7 @@ class PrepareWindow(QMainWindow):
             self.status.setText('Ready to preview · Original unchanged')
             self.render()
             self.update_controls()
+            self.process()
             return True
         except Exception as exc:
             if document is not None and document is not self.original:
@@ -453,6 +448,11 @@ class PrepareWindow(QMainWindow):
 
     def update_controls(self):
         loaded, busy = self.original is not None, self.job is not None
+        self.document_info.setVisible(loaded)
+        self.security.setVisible(loaded)
+        self.navigation.setVisible(loaded)
+        self.process_button.setVisible(loaded)
+        self.details_button.setVisible(self.result is not None)
         self.process_button.setEnabled(loaded and not busy)
         self.save_button.setEnabled(self.result is not None and not busy)
         self.cancel_button.setVisible(busy)

@@ -8,14 +8,16 @@ pytest.importorskip('PySide6')
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent
 from PySide6.QtWidgets import QApplication
-from preview_cleaner.qt_app import CantusWindow
+from preview_cleaner.qt_app import CantusWindow, configure_appearance
 from shiboken6 import delete
 from test_core import make_pdf
 
 
 @pytest.fixture(scope="session")
 def qt_app():
-    return QApplication.instance() or QApplication([])
+    app=QApplication.instance() or QApplication([])
+    configure_appearance(app)
+    return app
 
 
 @pytest.fixture
@@ -49,7 +51,7 @@ def test_qt_verified_export_and_invalidation(qt_window, tmp_path):
     source.write_bytes(data)
     assert window.load_path(source)
     assert not window.save_button.isEnabled()
-    window.process()
+    assert window.job is not None
     finish(app, window)
     assert not errors
     assert window.result.report['removed_count'] == 1
@@ -68,6 +70,7 @@ def test_qt_verified_export_and_invalidation(qt_window, tmp_path):
         window.save_to(output)
     window.target.setText('Draft')
     assert window.result is None and window.output is None
+    assert window.job is None
     assert not window.save_button.isEnabled()
     assert window.panes[1].stack.currentIndex() == 0
     with pytest.raises(RuntimeError):
@@ -79,7 +82,6 @@ def test_qt_cancel_replace_and_invalid_input(qt_window, tmp_path):
     source = tmp_path / 'score.pdf'
     source.write_bytes(make_pdf())
     window.load_path(source)
-    window.process()
     folder = window.job.folder
     window.cancel()
     assert not folder.exists() and window.job is None
@@ -92,7 +94,28 @@ def test_qt_cancel_replace_and_invalid_input(qt_window, tmp_path):
     window.process()
     old_job = window.job
     assert window.load_path(source)
-    assert old_job.closed and window.job is None
+    assert old_job.closed and window.job is not None and window.job is not old_job
+    finish(app, window)
+
+
+@pytest.mark.parametrize('prompt', [False, True])
+def test_auto_preview_after_password_uses_current_options(qt_window, tmp_path, monkeypatch, prompt):
+    import pymupdf
+    from PySide6.QtWidgets import QInputDialog
+    app, window, errors = qt_window
+    source = tmp_path / 'protected.pdf'
+    with pymupdf.open(stream=make_pdf(), filetype='pdf') as doc:
+        doc.save(source, encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                 owner_pw='owner', user_pw='secret', permissions=0)
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args: ('secret', True))
+    window.remove.setChecked(False)
+    assert window.load_path(source, password=None if prompt else 'secret')
+    assert window.job is not None
+    finish(app, window)
+    assert not errors
+    assert window.result.report['removed_count'] == 0
+    assert window.save_button.isEnabled()
+    assert list(tmp_path.iterdir()) == [source]
 
 
 def test_qt_drop_deferred_and_minimum_layout(qt_window, tmp_path):
