@@ -40,7 +40,6 @@ class PageOrganizer(WorkerDialog):
         self.order=self.track['pages']+[i for i in range(self.track['count']) if i not in self.track['pages']]
         self.kept=set(self.track['pages']); self.batch=0; self.loading=False
         root=QVBoxLayout(self)
-        root.addWidget(label('Shape the pages, keep the music', 'title'))
         root.addWidget(label('Crop hides page edges; it is reversible and is not redaction.', 'muted'))
         row=QHBoxLayout()
         for text,fn in [('Select all',self.select_all),('Keep',lambda:self.keep(True)),('Omit',lambda:self.keep(False)),
@@ -236,7 +235,7 @@ class CropDialog(QDialog):
 class ExportLayout(WorkerDialog):
     def __init__(self,owner):
         super().__init__(owner,'Export layout');self.resize(650,580)
-        root=QVBoxLayout(self);root.addWidget(label('Prepare the final collection','title'))
+        root=QVBoxLayout(self)
         tabs=QTabWidget();root.addWidget(tabs,1);self.fields={}
         current=export_options(owner.model)
         for title,keys in [('Document',['cover','contents','odd_starts']),('Page numbers',['numbers','number_start','number_from','number_position','number_margin']),('Print options',['flatten','optimize','image_quality'])]:
@@ -297,7 +296,7 @@ class ExportPreview(WorkerDialog):
         super().__init__(owner,'Final PDF preview');self.resize(1100,780)
         self.snapshot=snapshot;self.count=result['pages'];self.page=0
         self.reduced=export_options(snapshot)['image_quality']!='Original'
-        root=QVBoxLayout(self);root.addWidget(label('Review the final PDF','title'))
+        root=QVBoxLayout(self)
         before,after=result['original_size'],result['size']
         summary=f'{self.count} pages · {after/1024:,.0f} KB'
         if self.reduced:summary+=f' · Original {before/1024:,.0f} KB · {(before-after)/max(before,1):.1%} smaller'
@@ -309,7 +308,8 @@ class ExportPreview(WorkerDialog):
             self.views.append(view);row.addLayout(pane,1)
         root.addLayout(row,1);root.addWidget(self.status)
         actions=QHBoxLayout();actions.addWidget(button('← Previous',lambda:self.go(-1)));self.number=label('','muted');actions.addWidget(self.number)
-        actions.addWidget(button('Next →',lambda:self.go(1)));actions.addStretch();actions.addWidget(button('Close',self.reject,'quiet'))
+        actions.addWidget(button('Next →',lambda:self.go(1)));actions.addStretch()
+        if self.reduced:actions.addWidget(button('Close',self.reject,'quiet'))
         self.approve_button=button('Use this quality' if self.reduced else 'Done',self.approve,'primary');actions.addWidget(self.approve_button);root.addLayout(actions)
         self.render()
 

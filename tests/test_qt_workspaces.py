@@ -8,7 +8,7 @@ pytest.importorskip('PySide6')
 import pymupdf
 from PySide6.QtWidgets import QApplication, QMessageBox, QDialog
 from shiboken6 import delete
-from preview_cleaner.qt_app import CantusWindow, APP_STYLE
+from preview_cleaner.qt_app import CantusWindow, configure_appearance
 from preview_cleaner.qt_music_dialogs import PageOrganizer, ExportLayout, ExportPreview
 from preview_cleaner.pdf_layout import export_options
 
@@ -16,7 +16,7 @@ from preview_cleaner.pdf_layout import export_options
 @pytest.fixture(scope='session')
 def application():
     app=QApplication.instance() or QApplication([])
-    app.setStyle('Fusion');app.setStyleSheet(APP_STYLE)
+    configure_appearance(app)
     return app
 
 

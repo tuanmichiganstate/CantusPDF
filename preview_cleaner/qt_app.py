@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence, QIcon
+from PySide6.QtGui import QAction, QKeySequence, QIcon, QColor, QPalette
 from PySide6.QtWidgets import (QApplication, QMainWindow, QTabWidget, QDialog, QVBoxLayout,
     QHBoxLayout, QPlainTextEdit, QFileDialog, QMessageBox, QComboBox, QSpinBox, QLabel)
 from .qt_prepare import PrepareWindow, PreviewPane, STYLE, label, button
@@ -21,8 +21,32 @@ QTabBar::tab:selected { color: #263f38; border-bottom: 2px solid #994128; backgr
 QListWidget, QPlainTextEdit { background: #fffdf8; border: 1px solid #d9d7cc; }
 QListWidget::item { padding: 8px; }
 QListWidget::item:selected { background: #e3ebe2; color: #263f38; }
-QComboBox { background: #fffdf8; border: 1px solid #d5d1c5; padding: 7px; }
+QComboBox { background: #fffdf8; color: #263f38; border: 1px solid #d5d1c5; padding: 7px; }
+QComboBox QAbstractItemView { background: #fffdf8; color: #263f38; selection-background-color: #2e6253; selection-color: #ffffff; }
 '''
+
+
+def configure_appearance(app):
+    app.setStyle('Fusion')
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    palette=app.style().standardPalette()
+    colors={
+        'Window':'#f7f4ed', 'WindowText':'#263f38',
+        'Base':'#fffdf8', 'AlternateBase':'#f3efe6', 'Text':'#263f38',
+        'Button':'#fffdf8', 'ButtonText':'#263f38',
+        'ToolTipBase':'#fffdf8', 'ToolTipText':'#263f38',
+        'Highlight':'#2e6253', 'HighlightedText':'#ffffff',
+        'PlaceholderText':'#686e64', 'Link':'#2e6253', 'LinkVisited':'#994128',
+        'Light':'#ffffff', 'Midlight':'#eeece5', 'Mid':'#d5d1c5',
+        'Dark':'#8b9d8f', 'Shadow':'#62675c', 'BrightText':'#ffffff',
+        'Accent':'#2e6253',
+    }
+    for role,color in colors.items():
+        palette.setColor(getattr(QPalette.ColorRole,role),QColor(color))
+    for role in ('WindowText','Text','ButtonText'):
+        palette.setColor(QPalette.ColorGroup.Disabled,getattr(QPalette.ColorRole,role),QColor('#96988e'))
+    app.setPalette(palette)
+    app.setStyleSheet(APP_STYLE)
 
 
 class FullPrepare(PrepareWindow):
@@ -31,13 +55,11 @@ class FullPrepare(PrepareWindow):
         super().__init__()
         self.setAcceptDrops(True)
         for action in self.actions():self.removeAction(action)
-        side=self.document_info.parentWidget().layout()
-        side.insertWidget(side.indexOf(self.document_info)+1,button('PDF / security…',lambda:self.shell.show_metadata(self.path), 'quiet'))
-        side.insertWidget(side.indexOf(self.document_info)+2,button('Organize / add notes…',lambda:self.handoff(),'quiet'))
         for index,pane in enumerate(self.panes):
-            pane.layout().itemAt(0).layout().addWidget(button('Expand',lambda _,i=index:self.expand(i),'quiet'))
+            pane.expand_button=button('Expand',lambda _,i=index:self.expand(i),'quiet')
+            pane.expand_button.hide()
+            pane.layout().itemAt(0).layout().addWidget(pane.expand_button)
             pane.view.double_clicked.connect(lambda i=index:self.expand(i))
-        self.status.setText('Ready · Processing stays on your Mac')
 
     def process(self):
         if self.shell.acquire(self,'clean'):super().process()
@@ -145,6 +167,7 @@ class CantusWindow(QMainWindow):
         action(workspace,'Current PDF → Notes',lambda:self.prepare.handoff())
         action(workspace,'Current PDF → Collection',lambda:self.prepare.handoff('service'))
         tools=self.menuBar().addMenu('Tools')
+        action(tools,'PDF / security…',lambda:self.show_metadata(self.prepare.path))
         action(tools,'Batch printable copies…',lambda:self.open_batch())
         action(tools,'Join PDFs…',lambda:self.open_tool('join'))
         action(tools,'Split PDF…',lambda:self.open_tool('split'))
@@ -250,7 +273,7 @@ class CantusWindow(QMainWindow):
 
 
 def main():
-    app=QApplication(sys.argv);app.setApplicationName('Cantus PDF');app.setStyle('Fusion');app.setStyleSheet(APP_STYLE)
+    app=QApplication(sys.argv);app.setApplicationName('Cantus PDF');configure_appearance(app)
     base=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent.parent));app.setWindowIcon(QIcon(str(base/'assets/icon.png')))
     window=CantusWindow();window.show()
     if '--startup-report' in sys.argv:

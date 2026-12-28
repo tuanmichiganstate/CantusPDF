@@ -390,7 +390,11 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
         removed = sum(p.removed for p in rows)
         if progress:
             progress("Writing preview", 0, 1)
-        if removed or security_removed:
+        # Preserve optional content, but do not ask viewers to open Layers.
+        layers_panel_requested = doc.pagemode == "UseOC"
+        if layers_panel_requested:
+            doc.set_pagemode("UseNone")
+        if removed or security_removed or layers_panel_requested:
             encryption = (pymupdf.PDF_ENCRYPT_NONE if security_removed
                           else pymupdf.PDF_ENCRYPT_KEEP)
             output = doc.tobytes(garbage=1, deflate=True, clean=False,
