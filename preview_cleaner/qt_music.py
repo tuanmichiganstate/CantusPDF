@@ -210,7 +210,7 @@ class MusicWorkspace(QWidget):
         self.view.moved.connect(self.move_note)
         self.stage=QStackedWidget()
         empty=QWidget();content=QVBoxLayout(empty);content.addStretch()
-        content.addWidget(Emblem(sacred=self.kind=='service'),0,Qt.AlignmentFlag.AlignHCenter)
+        content.addWidget(Emblem(), 0, Qt.AlignmentFlag.AlignHCenter)
         title=label('Add notes to your music' if self.kind=='practice' else 'Arrange your service','title')
         title.setAlignment(Qt.AlignmentFlag.AlignCenter);title.setWordWrap(True);content.addWidget(title)
         hint=label('Use Open file above or drop a file into the list.' if self.kind=='practice' else 'Use Add files above or drop songs into the list.','muted')

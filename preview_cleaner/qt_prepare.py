@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 
 import pymupdf
-from PySide6.QtCore import Qt, QTimer, Signal, QRectF
-from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QImage, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsScene,
     QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -84,39 +84,15 @@ def show_text_details(parent, title, contents, height):
 
 
 class Emblem(QWidget):
-    def __init__(self, small=False, sacred=True):
+    def __init__(self, *, small=False):
         super().__init__()
-        self.small, self.sacred = small, sacred
-        self.setFixedSize(30, 42) if small else self.setFixedSize(180, 130)
-        self.setAccessibleName('Cantus cross and musical note' if sacred else 'Musical staff')
+        size = 42 if small else 112
+        self.setFixedSize(size, size)
+        self.setAccessibleName('Cantus PDF')
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.translate(self.width() / 2, self.height() / 2)
-        if self.small:
-            painter.scale(.65, .65)
-        else:
-            painter.setPen(QPen(QColor('#cbd0bf'), 1))
-            for y in range(-8, 33, 10):
-                painter.drawLine(-70, y, 70, y)
-            if self.sacred:
-                painter.drawLine(-35, 35, -35, -15)
-                painter.drawLine(-35, -15, 0, -48)
-                painter.drawLine(0, -48, 35, -15)
-                painter.drawLine(35, -15, 35, 35)
-        painter.setPen(QPen(QColor('#263f38'), 2))
-        if self.sacred:
-            painter.drawLine(0, -26, 0, 23)
-            painter.drawLine(-12, -12, 12, -12)
-            painter.setBrush(QColor('#994128'))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(-11, 19, 12, 8))
-        else:
-            for x, y in ((-30, 22), (0, 12), (30, 2)):
-                painter.drawLine(x, y, x, y - 30)
-                painter.setBrush(QColor('#2e6253'))
-                painter.drawEllipse(QRectF(x - 10, y - 3, 11, 7))
+        with QPainter(self) as painter:
+            self.windowIcon().paint(painter, self.rect())
 
 
 class ScoreView(QGraphicsView):
@@ -197,7 +173,7 @@ class PreviewPane(QFrame):
         content = QVBoxLayout(empty)
         content.setContentsMargins(16, 12, 16, 12)
         content.addStretch()
-        content.addWidget(Emblem(sacred=original), 0, Qt.AlignmentFlag.AlignHCenter)
+        content.addWidget(Emblem(), 0, Qt.AlignmentFlag.AlignHCenter)
         title = label('Open your music' if original else 'Review the result', 'title')
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         content.addWidget(title)

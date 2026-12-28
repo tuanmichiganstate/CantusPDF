@@ -24,6 +24,8 @@ QComboBox QAbstractItemView { background: #fffdf8; color: #263f38; selection-bac
 
 
 def configure_appearance(app):
+    base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
+    app.setWindowIcon(QIcon(str(base / 'assets/icon.png')))
     app.setStyle('Fusion')
     app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     palette=app.style().standardPalette()
@@ -216,7 +218,6 @@ class CantusWindow(QMainWindow):
 
 def main():
     app=QApplication(sys.argv);app.setApplicationName('Cantus PDF');configure_appearance(app)
-    base=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent.parent));app.setWindowIcon(QIcon(str(base/'assets/icon.png')))
     window=CantusWindow();window.show()
     if '--startup-report' in sys.argv:
         report=Path(sys.argv[sys.argv.index('--startup-report')+1])

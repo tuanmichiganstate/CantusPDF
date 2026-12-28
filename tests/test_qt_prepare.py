@@ -44,6 +44,28 @@ def finish(app, window):
     assert window.job is None
 
 
+def test_workspace_emblems_render_the_application_icon(qt_window):
+    from preview_cleaner.qt_prepare import Emblem
+
+    app, window, _ = qt_window
+    shell = window.shell
+    icon = app.windowIcon()
+    assert not icon.isNull()
+    for tab, count in enumerate((3, 1, 1)):
+        shell.tabs.setCurrentIndex(tab)
+        app.processEvents()
+        marks = [mark for mark in shell.findChildren(Emblem) if mark.isVisible()]
+        assert len(marks) == count
+        for mark in marks:
+            actual = mark.grab().toImage()
+            expected = icon.pixmap(mark.size(), mark.devicePixelRatioF()).toImage()
+            assert actual.size() == expected.size()
+            # Compare opaque artwork only. The header and workspace backgrounds differ.
+            for x, y in ((.25, .4), (.53, .31), (.5, .54), (.35, .65)):
+                point = int(x * actual.width()), int(y * actual.height())
+                assert actual.pixelColor(*point) == expected.pixelColor(*point)
+
+
 def test_qt_verified_export_and_invalidation(qt_window, tmp_path):
     app, window, errors = qt_window
     source = tmp_path / 'score.pdf'

@@ -1,10 +1,64 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <title>Cantus PDF — cross and music</title>
-  <rect x="56" y="56" width="912" height="912" rx="206" fill="#263f38"/>
-  <path d="M282 190H604L780 366V796Q780 834 742 834H282Q244 834 244 796V228Q244 190 282 190Z" fill="#fffdf8"/>
-  <path d="M604 190V328Q604 366 642 366H780" fill="#d9d7cc"/>
-  <path d="M348 722V460Q348 378 512 298Q676 378 676 460V722" fill="none" stroke="#bfc8b8" stroke-width="14"/>
-  <path d="M308 526H716M308 568H716M308 610H716M308 652H716M308 694H716" fill="none" stroke="#d9d7cc" stroke-width="8"/>
-  <path d="M536 386V670M458 468H614" fill="none" stroke="#263f38" stroke-width="30"/>
-  <ellipse cx="500" cy="676" rx="52" ry="34" fill="#994128" transform="rotate(-16 500 676)"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Cantus PDF — Open hymnal and cross-shaped note</title>
+  <defs>
+    <path id="tile" d="M392 100H632C731 100 785 100 835 134C856 148 876 168 890 189C924 239 924 293 924 392V632C924 731 924 785 890 835C876 856 856 876 835 890C785 924 731 924 632 924H392C293 924 239 924 189 890C168 876 148 856 134 835C100 785 100 731 100 632V392C100 293 100 239 134 189C148 168 168 148 189 134C239 100 293 100 392 100Z"/>
+    <linearGradient id="rim" x2="0.2" y2="1">
+      <stop stop-color="#a2e7ca"/><stop offset=".23" stop-color="#41897c"/>
+      <stop offset=".76" stop-color="#0e4b43"/><stop offset="1" stop-color="#052f2a"/>
+    </linearGradient>
+    <radialGradient id="jade" cx=".25" cy="0" r="1.08">
+      <stop stop-color="#3ca487"/><stop offset=".54" stop-color="#08594e"/>
+      <stop offset=".83" stop-color="#053c39"/><stop offset="1" stop-color="#04292c"/>
+    </radialGradient>
+    <linearGradient id="gold" x1=".05" y1="0" x2=".8" y2=".93">
+      <stop stop-color="#ffecae"/><stop offset=".29" stop-color="#fff7d3"/>
+      <stop offset=".58" stop-color="#ffdc86"/><stop offset=".85" stop-color="#ffb84d"/>
+      <stop offset="1" stop-color="#ed7a27"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#fffce7"/><stop offset=".5" stop-color="#f3b55e"/><stop offset="1" stop-color="#b56625"/>
+    </linearGradient>
+    <linearGradient id="paper" x2="1" y2="0">
+      <stop stop-color="#ffe9be"/><stop offset=".15" stop-color="#fff7df"/>
+      <stop offset=".56" stop-color="#fffef6"/><stop offset=".86" stop-color="#fff8e2"/>
+      <stop offset="1" stop-color="#e2be87"/>
+    </linearGradient>
+    <linearGradient id="leaf" x2="1" y2=".1">
+      <stop stop-color="#f6c878"/><stop offset=".46" stop-color="#fff3c5"/>
+      <stop offset="1" stop-color="#b36628"/>
+    </linearGradient>
+    <filter id="shadow" x="-50%" y="-50%" width="200%" height="220%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <path id="cantus" d="
+      M516.2 206 Q516.2 194 528.2 194 H555.8 Q567.8 194 567.8 206
+      V294 H662 Q674 294 674 306 V328.5 Q674 340.5 662 340.5 H567.8
+      V505 C567.8 558 509 600 449 600
+      C408 600 378 579 378 548 C378 499 442 464 494 468
+      C510 469.23 516.2 464 516.2 449 V340.5
+      H422 Q410 340.5 410 328.5 V306 Q410 294 422 294 H516.2 Z"/>
+    <path id="page" d="M260 549Q260 536 274 540C362 569 388 661 512 687V795C414 708 366 709 270 664Q260 660 260 650Z"/>
+    <path id="pages" d="M224 588Q224 574 238 578Q375 636 512 715V807C413 732 309 761 235 719Q224 714 224 704Z"/>
+    <path id="cover" d="M189 640Q189 624 204 629L512 732V827C390 757 295 827 199 767Q189 761 189 751Z"/>
+    <g id="book">
+      <use xlink:href="#cover" fill="url(#leaf)"/>
+      <use xlink:href="#pages" fill="#573118" opacity=".35" y="8"/>
+      <use xlink:href="#pages" fill="url(#paper)"/>
+      <use xlink:href="#page" fill="#754816" opacity=".32" y="7"/>
+      <use xlink:href="#page" fill="url(#paper)"/>
+      <path d="M264 547C350 573 393 666 510 690" stroke="#fffef1" stroke-width="5" stroke-linecap="round" fill="none"/>
+    </g>
+  </defs>
+  <use xlink:href="#tile" fill="#001610" opacity=".24" filter="url(#shadow)" y="12"/>
+  <use xlink:href="#tile" fill="url(#rim)"/>
+  <use xlink:href="#tile" fill="url(#jade)" transform="translate(5.12 5.12) scale(.99)"/>
+  <g fill="#001813" opacity=".65" filter="url(#shadow)" transform="translate(0 19)">
+    <use xlink:href="#cantus"/>
+    <use xlink:href="#cover"/>
+    <use xlink:href="#cover" transform="translate(1024 0) scale(-1 1)"/>
+  </g>
+  <use xlink:href="#cantus" fill="url(#edge)" stroke="url(#edge)" stroke-width="7" y="3"/>
+  <use xlink:href="#cantus" fill="url(#gold)" stroke="#fffad6" stroke-width="2.5" stroke-opacity=".56"/>
+  <use xlink:href="#book"/>
+  <use xlink:href="#book" transform="translate(1024 0) scale(-1 1)"/>
 </svg>

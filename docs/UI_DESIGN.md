@@ -2,9 +2,12 @@
 
 The desktop app implements the Google Stitch direction in PySide6 Essentials:
 warm paper surfaces, dark green text, restrained terracotta actions and serif
-headings. The Latin-cross/music-note identity is drawn locally with QPainter in
-`qt_prepare.py`; the application icon is editable SVG. Decorative artwork stays
-out of exported PDFs.
+headings. The Dock icon pairs a gold cross-shaped note with an open hymnal on a
+deep green tile. Keep the gap between the note and pages visible at small sizes.
+Edit `assets/icon.svg` and use the shared Qt SVG renderer in `scripts/build_icon.py`
+to preserve gradients and transparency in the PNG, ICNS and Windows ICO.
+The Prepare header and the empty states in all three workspaces use the
+application icon. Decorative artwork stays out of exported PDFs.
 
 ## Workspaces
 
