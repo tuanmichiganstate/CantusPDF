@@ -1,15 +1,15 @@
 {
   "passed": true,
-  "generated_at_utc": "2026-12-28T17:58:02.074301+00:00",
+  "generated_at_utc": "2026-12-28T18:12:33.202723+00:00",
   "platform": "Darwin 27.2.1 arm64",
-  "source_revision": "59e3504e1e408fa514993425c329f314a84086b6",
+  "source_revision": "3d6247282cf3cf9b69750db63418d249f64e19a1",
   "source_worktree_dirty": true,
   "release_tests": {
-    "tests": 580,
+    "tests": 589,
     "failures": 0,
     "errors": 0,
     "skipped": 0,
-    "passed": 580
+    "passed": 589
   },
   "checks": [
     "Prepare: verified overlay removal, printable export and source preservation",
@@ -24,7 +24,7 @@
     "Portable projects: reopen after original source files are removed"
   ],
   "archive": "dist/CantusPDF-macOS-arm64.zip",
-  "archive_sha256": "d30ea02f9ac32ff22f2568f453039ce986b0280d5b18ecbc46706c66ee172d0e",
+  "archive_sha256": "0e97edfd1ddc9d4e04b210354425ad70c039bccdd5b2a31aee50502eebe15f75",
   "signature_verified": true,
   "notarized": false,
   "separate_mac_tested": false

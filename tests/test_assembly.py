@@ -309,6 +309,68 @@ def test_encrypted_inputs_blocked_even_without_opening_password(tmp_path, passwo
         inspect(path)
 
 
+@pytest.mark.parametrize('storage', ['direct', 'form_reference', 'fields_reference'])
+def test_empty_acroform_allows_split_and_join(tmp_path, storage):
+    path = tmp_path / 'Empty form.pdf'
+    with pymupdf.open() as doc:
+        for text in ('First', 'Second'):
+            doc.new_page().insert_text((50, 60), text)
+        fields = '[]'
+        if storage == 'fields_reference':
+            ref = doc.get_new_xref()
+            doc.update_object(ref, fields)
+            fields = f'{ref} 0 R'
+        form = f'<< /Fields {fields} >>'
+        if storage == 'form_reference':
+            ref = doc.get_new_xref()
+            doc.update_object(ref, form)
+            form = f'{ref} 0 R'
+        doc.xref_set_key(doc.pdf_catalog(), 'AcroForm', form)
+        doc.save(path)
+    before = path.read_bytes()
+    row = inspect(path)
+    parts = execute(tmp_path, 'split', [row], mode='Every page')
+    assert len(parts['outputs']) == 2
+    other = source(tmp_path / 'Other.pdf', pages=1)
+    joined = execute(tmp_path, 'join', [row, other])
+    with pymupdf.open(joined['outputs'][0]) as result:
+        assert len(result) == 3
+        assert [result[i].get_text().strip() for i in range(2)] == ['First', 'Second']
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('form', [
+    '<< /Fields [] /XFA (data) >>',
+    '<< /Fields [<< /FT /Tx /T (hidden) >>] >>',
+    '<< /Fields () >>',
+    '<< /Fields [] /SigFlags 3 >>',
+    '<< >>',
+])
+def test_incomplete_or_active_acroform_stays_blocked(tmp_path, form):
+    path = tmp_path / 'Form.pdf'
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.xref_set_key(doc.pdf_catalog(), 'AcroForm', form)
+        doc.save(path)
+    with pytest.raises(CleanerError, match='forms|signature'):
+        inspect(path)
+
+
+def test_widget_with_empty_field_list_stays_blocked(tmp_path):
+    path = tmp_path / 'Widget.pdf'
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        widget = pymupdf.Widget()
+        widget.field_name = 'visible'
+        widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        widget.rect = pymupdf.Rect(20, 20, 100, 50)
+        page.add_widget(widget)
+        doc.xref_set_key(doc.pdf_catalog(), 'AcroForm', '<< /Fields [] >>')
+        doc.save(path)
+    with pytest.raises(CleanerError, match='forms'):
+        inspect(path)
+
+
 @pytest.mark.parametrize('feature', ['form', 'signature', 'attachment', 'layers', 'tagged'])
 def test_unsupported_document_features_blocked(tmp_path, feature):
     path = tmp_path / 'unsupported.pdf'

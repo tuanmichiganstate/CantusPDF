@@ -55,6 +55,8 @@ The UI uses PySide6 Essentials. `qt_app.py` owns persistent workspace tabs, shar
 - Join and Split reject encrypted, signed and unsupported structures. Verify
   input hashes, page order, geometry, text and rendered content before export.
   The 100 MB and 300-page limits apply per file and to the combined Join input.
+  Accept only a bare empty field list as an inert AcroForm placeholder.
+  Keep the independent page widget and signature checks for all sources.
 - Keep the previous Split plan until a replacement passes inspection. Store part
   size and custom ranges separately. Recheck source order, hashes and split
   options after the destination dialog. A pending drop must be inspected before

@@ -246,8 +246,10 @@ If export stops with an error, this list is available even for a single saved fi
 If you cancel the transfer or the source has changed, the tool keeps your list
 and selection so you can try again.
 
-Music imports and Join/Split conservatively reject encrypted, signed and unsupported
-document structures. They never clean overlays or unlock PDFs automatically. Use
+Music imports and Join/Split accept a PDF with an empty form placeholder
+(`/AcroForm` containing only `/Fields []`) if no page has a form widget.
+Interactive forms, XFA, signed and encrypted PDFs remain unsupported.
+These tools never clean overlays or unlock PDFs automatically. Use
 Prepare first when needed. Page content remains vector except deliberately resized
 images or rendered annotation appearances. Processing stays local.
 

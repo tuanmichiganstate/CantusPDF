@@ -18,6 +18,15 @@ from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES, _signed, read_pdf, sh
 from .pdf_layout import at_origin, origin_view
 
 
+def _empty_acroform(data):
+    """Some PDF writers leave an empty field list even on ordinary pages."""
+    with PdfReader(io.BytesIO(data)) as reader:
+        form = reader.trailer['/Root']['/AcroForm']
+        # Only accept the bare placeholder. XFA and other form data may be
+        # meaningful even without fields. Page widgets are checked separately.
+        return isinstance(form, dict) and form.keys() == {'/Fields'} and form['/Fields'] == []
+
+
 def open_source(path, expected=None):
     data = read_pdf(path)
     if expected is not None and digest(data) != expected:
@@ -34,8 +43,10 @@ def open_source(path, expected=None):
         if _signed(doc):
             raise CleanerError("PDFs with signatures or signature fields are not supported.")
         catalog = doc.pdf_catalog()
-        unsupported = [('AcroForm', 'interactive forms'), ('OCProperties', 'layers'),
-                       ('StructTreeRoot', 'tagged content'), ('Collection', 'portfolios'),
+        if doc.xref_get_key(catalog, 'AcroForm')[0] != 'null' and not _empty_acroform(data):
+            raise CleanerError("Interactive forms are not supported by Join / Split.")
+        unsupported = [('OCProperties', 'layers'), ('StructTreeRoot', 'tagged content'),
+                       ('Collection', 'portfolios'),
                        ('AF', 'associated files'), ('Names/JavaScript', 'document scripts')]
         for key, label in unsupported:
             if doc.xref_get_key(catalog, key)[0] != 'null':
