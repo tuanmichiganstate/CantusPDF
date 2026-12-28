@@ -3,12 +3,8 @@ from datetime import datetime, timedelta, timezone
 import re
 
 
-def page_number(value, count, current):
-    """Clamp numeric entries; preserve the current page for invalid input."""
-    try:
-        return min(max(int(value.strip()), 1), count) - 1
-    except (ValueError, AttributeError):
-        return current
+def count_label(count, noun='page'):
+    return f"{count} {noun}" + ("" if count == 1 else "s")
 
 
 def result_notice(report, page):

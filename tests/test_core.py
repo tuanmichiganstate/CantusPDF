@@ -3,7 +3,7 @@ import pytest
 import pymupdf
 from preview_cleaner.core import (
     CleanerError, PasswordNeeded, UnsupportedContent, analyze, clean,
-    find_patches, open_pdf, parse_instructions, save_new,
+    find_patches, open_pdf, parse_instructions, read_limited, save_new,
 )
 
 
@@ -22,6 +22,23 @@ def make_pdf(show=b"(Preview) Tj", *, fontsize=72, rotation=True, extra=b"", mod
     data = doc.tobytes()
     doc.close()
     return data
+
+
+def test_input_grows_after_initial_size_check(tmp_path, monkeypatch):
+    path = tmp_path / 'growing.pdf'
+    path.write_bytes(b'1234')
+    assert read_limited(path, 4, 'too large') == b'1234'
+    original_open = type(path).open
+
+    def open_larger_file(current, mode, *args, **kwargs):
+        if current == path and mode == 'rb':
+            with original_open(path, 'ab') as stream:
+                stream.write(b'5')
+        return original_open(current, mode, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), 'open', open_larger_file)
+    with pytest.raises(CleanerError, match='too large'):
+        read_limited(path, 4, 'too large')
 
 
 def test_basic_removes_only_mark():
@@ -96,6 +113,26 @@ def test_inline_image_is_not_tokenized_as_text():
         parse_instructions(b"q BI /W 1 /H 1 /BPC 8 /CS /G ID (Preview) Tj EI Q")
 
 
+def test_combined_stream_limit_stops_before_reading_next_stream(monkeypatch):
+    from preview_cleaner import core
+    source = make_pdf()
+    with open_pdf(source) as doc:
+        streams = doc[0].get_contents()
+        assert len(streams) >= 3
+        limit = sum(len(doc.xref_stream(x)) for x in streams[:2])
+    monkeypatch.setattr(core, 'MAX_CONTENT_BYTES', limit)
+    read = pymupdf.Document.xref_stream
+    seen = []
+    def record(doc, xref):
+        seen.append(xref)
+        return read(doc, xref)
+    monkeypatch.setattr(pymupdf.Document, 'xref_stream', record)
+    result = clean(source)
+    assert seen == streams[:2]
+    assert result.report['unsupported_pages'] == [1]
+    assert result.pdf_bytes == source
+
+
 def test_comments_are_not_replaced():
     raw = b"% BT (Preview) Tj ET\nBT /F 90 Tf (Preview) Tj ET\n% keep"
     patches = find_patches(raw, "Preview")
@@ -147,6 +184,42 @@ def test_no_overwrite(tmp_path):
     with pytest.raises(CleanerError):
         save_new(dest, b"replacement")
     assert dest.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize('write_failed', [False, True])
+def test_save_detects_replaced_output_and_preserves_new_owner(tmp_path, monkeypatch, write_failed):
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    dest = tmp_path / 'copy.pdf'
+    replacement = tmp_path / 'other.pdf'
+    replacement.write_bytes(b'another document')
+    original_open = Path.open
+
+    @contextmanager
+    def replace_after_close(path, *args, **kwargs):
+        with original_open(path, *args, **kwargs) as stream:
+            yield stream
+        replacement.replace(path)
+        if write_failed:
+            raise OSError('late write error')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'open', replace_after_close)
+        with pytest.raises(CleanerError):
+            save_new(dest, b'first document')
+    assert dest.read_bytes() == b'another document'
+
+
+def test_save_removes_own_incomplete_file(tmp_path, monkeypatch):
+    def fail(_):
+        raise OSError('disk error')
+
+    monkeypatch.setattr('preview_cleaner.core.os.fsync', fail)
+    dest = tmp_path / 'partial.pdf'
+    with pytest.raises(CleanerError, match='disk error'):
+        save_new(dest, b'incomplete')
+    assert not dest.exists()
 
 
 def test_input_path_cannot_be_output(tmp_path):

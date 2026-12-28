@@ -5,7 +5,7 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-from preview_cleaner.assembly import inspect, run_request, split_ranges
+from preview_cleaner.assembly import inspect, run_request, split_ranges, verify_pages
 from preview_cleaner.assembly_jobs import AssemblyJob
 from preview_cleaner.core import CleanerError
 
@@ -24,6 +24,21 @@ def source(path, prefix='Document', pages=3):
         doc.set_metadata(dict(title=prefix, author='Synthetic tester'))
         doc.set_toc([[1, f'{prefix} start', 1], [2, 'Last page', pages]])
         doc.set_page_labels([dict(startpage=0, prefix=prefix + '-', style='D', firstpagenum=1)])
+        doc.save(path)
+    return inspect(path)
+
+
+def nested_source(path):
+    with pymupdf.open() as doc:
+        for i in range(5):
+            doc.new_page(width=300, height=500).insert_text((40, 100), f'Score {i + 1}')
+        for i in range(5):
+            doc[i].insert_link({'kind': pymupdf.LINK_GOTO, 'page': (i + 1) % 5,
+                                'from': pymupdf.Rect(20, 20, 50, 50)})
+        doc[0].insert_link({'kind': pymupdf.LINK_URI, 'from': pymupdf.Rect(60, 60, 90, 90),
+                            'uri': 'https://example.org'})
+        doc[0].set_rotation(90)
+        doc.set_toc([[1, 'A', 1], [1, 'B', 2], [2, 'B1', 3], [2, 'B2', 4], [3, 'B2.1', 5]])
         doc.save(path)
     return inspect(path)
 
@@ -66,6 +81,195 @@ def test_split_modes_preserve_pages_and_metadata(tmp_path, mode, value, counts):
             assert doc.metadata['author'] == 'Synthetic tester'
             assert 'Preview' in doc[0].get_text()
             assert doc[0].get_label().startswith('Document-')
+
+
+def test_split_keeps_siblings_when_parent_is_omitted(tmp_path):
+    row = nested_source(tmp_path / 'Nested.pdf')
+    result = execute(tmp_path, 'split', [row], mode='Custom ranges', value='3-5')
+    with pymupdf.open(result['outputs'][0]) as doc:
+        assert doc.get_toc() == [[1, 'B1', 1], [1, 'B2', 2], [2, 'B2.1', 3]]
+        assert [link['page'] for page in doc for link in page.get_links()] == [1, 2]
+
+
+@pytest.mark.parametrize('operation', ['join', 'split'])
+@pytest.mark.parametrize('rotation', [0, 90, 180, 270])
+def test_assembly_keeps_destination_position_zoom_and_page_labels(tmp_path, operation, rotation):
+    path = tmp_path / 'score.pdf'
+    with pymupdf.open() as doc:
+        for _ in range(4):
+            doc.new_page(width=500, height=700)
+        doc[1].insert_link({'kind': pymupdf.LINK_GOTO, 'from': pymupdf.Rect(60, 80, 90, 110),
+                            'page': 2, 'to': pymupdf.Point(123, 234), 'zoom': 1.3})
+        doc.set_toc([[1, 'Refrain', 3, dict(kind=pymupdf.LINK_GOTO, page=2,
+                                              to=pymupdf.Point(123, 234), zoom=1.3)]])
+        for p in doc:
+            p.set_cropbox(pymupdf.Rect(30, 40, 420, 590))
+            p.set_rotation(rotation)
+        doc.set_page_labels([dict(startpage=0, prefix='Intro ', style='r', firstpagenum=1),
+                             dict(startpage=3, prefix='Song-', style='D', firstpagenum=40)])
+        doc.save(path)
+    original = path.read_bytes()
+    row = inspect(path)
+    if operation == 'join':
+        result = execute(tmp_path, operation, [source(tmp_path / 'a.pdf', pages=1), row])
+        start = 2
+    else:
+        result = execute(tmp_path, operation, [row], mode='Custom ranges', value='2-4')
+        start = 0
+    with pymupdf.open(path) as before, pymupdf.open(result['outputs'][0]) as after:
+        bookmark = after.get_toc(False)[-1]
+        target = before.get_toc(False)[0][-1]
+        assert bookmark[2] == start + 2
+        assert tuple(bookmark[-1]['to']) == pytest.approx(tuple(target['to']))
+        assert bookmark[-1]['zoom'] == pytest.approx(1.3)
+        link, = after[start].get_links()
+        assert link['page'] == start + 1
+        assert tuple(link['to']) == pytest.approx(tuple(target['to']))
+        assert after.xref_get_key(link['xref'], 'A/D')[1].endswith('/XYZ 123 466 1.3]')
+        assert [after[start+i].get_label() for i in range(3)] == ['Intro ii', 'Intro iii', 'Song-40']
+        rules = after.get_page_labels()
+        assert [rule.get('style') for rule in rules[-2:]] == ['r', 'D']
+        assert rules[-2]['firstpagenum'] == (2 if operation == 'split' else 1)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize('operation', ['join', 'split'])
+def test_plain_pdfs_use_output_page_numbers_without_synthetic_labels(tmp_path, operation):
+    rows = [nested_source(tmp_path / 'one.pdf')]
+    if operation == 'join':
+        rows.append(nested_source(tmp_path / 'two.pdf'))
+    result = execute(tmp_path, operation, rows, mode='Custom ranges', value='3-4')
+    with pymupdf.open(result['outputs'][0]) as doc:
+        assert doc.get_page_labels() == []
+
+
+def test_join_resumes_physical_numbering_around_labelled_pdf(tmp_path):
+    rows = [nested_source(tmp_path / 'one.pdf'), source(tmp_path / 'two.pdf', 'Act', 2),
+            nested_source(tmp_path / 'three.pdf')]
+    result = execute(tmp_path, 'join', rows)
+    with pymupdf.open(result['outputs'][0]) as doc:
+        assert [p.get_label() for p in doc] == [
+            '1', '2', '3', '4', '5', 'Act-1', 'Act-2', '8', '9', '10', '11', '12']
+
+
+@pytest.mark.parametrize('prefix', ['Bài hát ', 'Verse / refrain ', 'Part (A) ', 'A\\B '])
+def test_split_preserves_label_prefix_bytes(tmp_path, prefix):
+    from io import BytesIO
+    from pypdf.generic import read_object
+    path = tmp_path / 'labels.pdf'
+    data = prefix.encode('ascii') if prefix.isascii() else b'\xfe\xff' + prefix.encode('utf-16-be')
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.new_page()
+        doc.xref_set_key(doc.pdf_catalog(), 'PageLabels', f'<</Nums[0<</P <{data.hex()}> /S/D>>]>>')
+        doc.save(path)
+    result = execute(tmp_path, 'split', [inspect(path)], mode='Custom ranges', value='2')
+    with pymupdf.open(result['outputs'][0]) as output:
+        _, array = output.xref_get_key(output.pdf_catalog(), 'PageLabels/Nums')
+        start, label = read_object(BytesIO(array.encode()), None)
+        assert start == 0 and label['/P'] == prefix and label['/St'] == 2
+
+
+@pytest.mark.parametrize('view', ['/XYZ null 420 null', '/Fit', '/FitH 420', '/FitR 10 20 100 110'])
+def test_split_keeps_view_modes_and_null_coordinates(tmp_path, view):
+    path = tmp_path / 'song.pdf'
+    source(tmp_path / 'base.pdf')
+    with pymupdf.open(tmp_path / 'base.pdf') as doc:
+        for item in (doc[0].get_links()[0], doc.get_toc(False)[-1][-1]):
+            doc.xref_set_key(item['xref'], 'A/D', f'[{doc[1].xref} 0 R {view}]')
+        doc.save(path)
+    result = execute(tmp_path, 'split', [inspect(path)], mode='Custom ranges', value='1-2')
+    with pymupdf.open(result['outputs'][0]) as output:
+        for item in (output[0].get_links()[0], output.get_toc(False)[-1][-1]):
+            assert output.xref_get_key(item['xref'], 'A/D')[1] == f'[{output[1].xref} 0 R{view}]'
+
+
+def test_join_generated_bookmark_opens_at_cropped_top_left(tmp_path):
+    path = tmp_path / 'cropped.pdf'
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=460, height=700)
+        page.set_cropbox(pymupdf.Rect(70, 85, 430, 610))
+        page.set_rotation(270)
+        doc.save(path)
+    result = execute(tmp_path, 'join', [source(tmp_path / 'first.pdf'), inspect(path)])
+    with pymupdf.open(result['outputs'][0]) as output:
+        level, title, page, item = output.get_toc(False)[-1]
+        assert (level, title, page) == (1, 'cropped.pdf', 4)
+        assert tuple(item['to']) == pytest.approx((0, 0), abs=.01)
+
+
+def test_split_rebases_nested_page_label_tree(tmp_path):
+    path = tmp_path / 'tree.pdf'
+    with pymupdf.open() as doc:
+        for _ in range(4):
+            doc.new_page()
+        first = doc.get_new_xref()
+        doc.update_object(first, '<</Nums [0 <</S/r>>] /Limits [0 0]>>')
+        second = doc.get_new_xref()
+        doc.update_object(second, '<</Nums [2 <</P (Index)/St 5>>] /Limits [2 2]>>')
+        children = doc.get_new_xref()
+        doc.update_object(children, f'[{first} 0 R {second} 0 R]')
+        doc.xref_set_key(doc.pdf_catalog(), 'PageLabels', f'<</Kids {children} 0 R>>')
+        doc.save(path)
+    out = execute(tmp_path, 'split', [inspect(path)], mode='Custom ranges', value='2-4')
+    with pymupdf.open(out['outputs'][0]) as result:
+        assert [page.get_label() for page in result] == ['ii', 'Index', 'Index']
+
+
+@pytest.mark.parametrize('fault', ['labels', 'bookmark'])
+def test_export_rejects_wrong_label_or_bookmark_before_publication(tmp_path, monkeypatch, fault):
+    from preview_cleaner import assembly
+    row = source(tmp_path / 'Source.pdf')
+    if fault == 'labels':
+        monkeypatch.setattr(assembly, 'set_labels', lambda doc, rules: None)
+    else:
+        apply_view = assembly._set_view
+
+        def move_bookmark(doc, item, target, view):
+            if 'from' not in item:
+                view = '/XYZ 100 200 2'
+            apply_view(doc, item, target, view)
+
+        monkeypatch.setattr(assembly, '_set_view', move_bookmark)
+    with pytest.raises(CleanerError, match='verification failed'):
+        execute(tmp_path, 'split', [row], mode='Custom ranges', value='1-3')
+    assert not list((tmp_path / 'outputs').iterdir())
+
+
+@pytest.mark.parametrize('change', ['wrong_page', 'missing_uri', 'swapped', 'position', 'zoom'])
+def test_verification_detects_invisible_link_changes(change):
+    def linked_pdf(changed):
+        with pymupdf.open() as doc:
+            for _ in range(3):
+                doc.new_page()
+            pages = [1, 2]
+            if changed and change == 'wrong_page':
+                pages[0] = 2
+            if changed and change == 'swapped':
+                pages.reverse()
+            for y, target in zip([20, 80], pages):
+                doc[0].insert_link({'kind': pymupdf.LINK_GOTO, 'from': pymupdf.Rect(20, y, 50, y+20),
+                                    'page': target,
+                                    'to': pymupdf.Point(0, 50 if changed and change == 'position' else 0),
+                                    'zoom': 2 if changed and change == 'zoom' else 1})
+            if not changed or change != 'missing_uri':
+                doc[0].insert_link({'kind': pymupdf.LINK_URI, 'from': pymupdf.Rect(20, 140, 50, 160),
+                                    'uri': 'https://example.org'})
+            return doc.tobytes()
+
+    with pymupdf.open(stream=linked_pdf(False), filetype='pdf') as original, \
+            pymupdf.open(stream=linked_pdf(True), filetype='pdf') as changed:
+        assert original[0].get_pixmap().digest == changed[0].get_pixmap().digest
+        with pytest.raises(CleanerError, match='link'):
+            verify_pages(changed, [(original, 0, 2)], lambda _: None)
+
+
+def test_split_rejects_lost_bookmarks_before_writing(tmp_path, monkeypatch):
+    row = nested_source(tmp_path / 'Nested.pdf')
+    monkeypatch.setattr(pymupdf.Document, 'set_toc', lambda *args: None)
+    with pytest.raises(CleanerError, match='bookmark'):
+        execute(tmp_path, 'split', [row], mode='Custom ranges', value='3-5')
+    assert not list((tmp_path / 'outputs').iterdir())
 
 
 def test_split_remaps_bookmarks_and_drops_external_part_links(tmp_path):
@@ -159,6 +363,7 @@ def test_worker_inspection_reports_each_file_and_keeps_running(tmp_path):
     events = finish(job)
     results = [e[1] for e in events if e[0] == 'inspected']
     assert 'error' in results[0] and results[1]['pages'] == 3
+    assert set(results[1]) == {'path', 'hash', 'bytes', 'pages', 'thumbnail'}
     assert events[-1][0] == 'done' and not job.folder.exists()
 
 
@@ -172,6 +377,20 @@ def test_worker_exports_and_recovers_completed_outputs(tmp_path):
     assert not list(tmp_path.glob('.*.tmp'))
 
 
+def test_interrupted_receipts_keep_completed_paths_and_release_worker(tmp_path):
+    job = AssemblyJob(dict(operation='inspect', paths=[]))
+    completed = tmp_path / 'Bài hát.pdf'
+    completed.write_bytes(b'completed')
+    receipt = json.dumps(str(completed)).encode()
+    (job.folder / 'saved.jsonl').write_bytes(receipt + b'\nnull\n"partial\xff')
+    (job.folder / 'publishing.json').write_text('null')
+    job.close()
+    job.close()
+    assert job.outputs == [str(completed)]
+    assert job.process.poll() is not None and job.receiver.closed
+    assert not job.folder.exists() and completed.read_bytes() == b'completed'
+
+
 def test_cancel_removes_staging_but_recovers_published_file(tmp_path):
     # Model the exact interrupted state after link(), before receipt emission.
     job = AssemblyJob(dict(operation='inspect', paths=[]))
@@ -183,10 +402,41 @@ def test_cancel_removes_staging_but_recovers_published_file(tmp_path):
     import os
     os.link(staging, dest)
     stat = staging.stat()
-    (job.folder / 'staging.json').write_text(json.dumps(str(staging)))
+    (job.folder / 'staging.json').write_text(json.dumps(dict(path=str(staging), inode=[stat.st_dev, stat.st_ino])))
     (job.folder / 'publishing.json').write_text(json.dumps(dict(path=str(dest), inode=[stat.st_dev, stat.st_ino])))
     job.close()
     assert job.outputs == [str(dest)] and dest.exists() and not staging.exists()
+
+
+@pytest.mark.parametrize('change', ['link', 'size'])
+def test_cancel_does_not_report_changed_pending_output(tmp_path, change):
+    dest = tmp_path / 'result.pdf'
+    dest.write_bytes(b'complete')
+    stat = dest.stat()
+    if change == 'link':
+        moved = dest.rename(tmp_path / 'moved.pdf')
+        try:
+            dest.symlink_to(moved)
+        except (OSError, NotImplementedError):
+            pytest.skip('Symbolic links unavailable')
+    else:
+        dest.write_bytes(b'truncated')
+    job = AssemblyJob(dict(operation='inspect', paths=[]))
+    info = dict(path=str(dest), inode=[stat.st_dev, stat.st_ino], size=stat.st_size)
+    (job.folder / 'publishing.json').write_text(json.dumps(info))
+    job.close()
+    assert job.outputs == [] and dest.exists()
+
+
+@pytest.mark.parametrize('name_only', [True, False])
+def test_close_keeps_unowned_staging_file(tmp_path, name_only):
+    job = AssemblyJob(dict(operation='inspect', paths=[]))
+    staging = tmp_path / f'.{job.folder.name}.pdf.tmp'
+    staging.write_bytes(b'unrelated')
+    marker = str(staging) if name_only else dict(path=str(staging), inode=[-1, -1])
+    (job.folder / 'staging.json').write_text(json.dumps(marker))
+    job.close()
+    assert staging.read_bytes() == b'unrelated'
 
 
 def test_no_cleaning_pipeline_invoked(tmp_path, monkeypatch):

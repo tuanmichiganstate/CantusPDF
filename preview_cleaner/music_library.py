@@ -2,25 +2,26 @@
 from __future__ import annotations
 
 import base64
-from contextlib import ExitStack
-import hashlib
 import html
 import io
 import json
-import math
 import os
 from pathlib import Path
 import re
 import struct
+from tempfile import NamedTemporaryFile
 import uuid
 import zipfile
 
 import pymupdf
 
-from .assembly import digest, open_source, publish, verify_pages
-from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES
-from .pdf_layout import (validate_edits, export_options, apply_geometry, layout_plan,
-                         add_front_matter, add_contents_links, add_page_numbers)
+from .assembly import (digest, insert_pages, mapped_labels, mapped_toc, open_source, publish,
+                       read_labels, set_bookmarks, set_labels, source_bookmarks, staged_output,
+                       verify_labels, verify_pages)
+from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES, json_bytes, read_limited
+from .pdf_layout import (valid_crop, validate_edits, export_options, apply_geometry, layout_plan,
+                         add_front_matter, add_contents_links, add_page_numbers, verify_navigation,
+                         prepare_comment_icons)
 
 NOTE_PREFIX = 'PreviewCleanerNote:1:'
 FORMAT = 'preview-cleaner-music-set'
@@ -70,20 +71,23 @@ def validate_note(note, count):
     if note.get('scope') not in ('song', 'service') or type(note.get('print')) is not bool:
         raise CleanerError('Invalid note scope or print setting.')
     rect = note.get('rect')
-    if not isinstance(rect, list) or len(rect) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in rect):
+    if not isinstance(rect, list) or len(rect) != 4 or any(type(v) not in (int, float) for v in rect):
         raise CleanerError('Invalid note position.')
     x, y, w, h = rect
     if not (0 <= x < 1 and 0 <= y < 1 and .01 <= w <= 1 and .01 <= h <= 1 and x + w <= 1.000001 and y + h <= 1.000001):
         raise CleanerError('The note must fit inside the page.')
-    if note.get('rotation', 0) not in (0, 90, 180, 270):
+    rotation = note.get('rotation', 0)
+    if type(rotation) is not int or rotation not in (0, 90, 180, 270):
         raise CleanerError('Invalid note rotation.')
     size = note.get('size')
-    if type(size) not in (int, float) or not math.isfinite(size) or not 8 <= size <= 40:
+    if type(size) not in (int, float) or not 8 <= size <= 40:
         raise CleanerError('Note text size must be between 8 and 40 pt.')
 
 
-def validate_model(model):
-    if not isinstance(model, dict) or model.get('format') != FORMAT or model.get('version') not in (1, 2):
+def validate_model(model) -> bytes:
+    """Validate the project and return the exact manifest bytes allowed in its archive."""
+    if (not isinstance(model, dict) or model.get('format') != FORMAT
+            or type(model.get('version')) is not int or model['version'] not in (1, 2)):
         raise CleanerError('Unsupported music-set format or version.')
     if model.get('kind') not in ('service', 'practice') or not isinstance(model.get('title'), str) or len(model['title']) > 300:
         raise CleanerError('Invalid music-set details.')
@@ -98,7 +102,7 @@ def validate_model(model):
         if not isinstance(track, dict) or not isinstance(track.get('id'), str) or track['id'] in ids:
             raise CleanerError('Invalid or duplicate song identity.')
         ids.add(track['id'])
-        if not re.fullmatch('[a-f0-9]{64}', track.get('asset', '')):
+        if not isinstance(track.get('asset'), str) or not re.fullmatch('[a-f0-9]{64}', track['asset']):
             raise CleanerError('Invalid PDF asset identity.')
         for field in ('title', 'section', 'source_name'):
             if not isinstance(track.get(field), str) or len(track[field]) > 300:
@@ -119,8 +123,13 @@ def validate_model(model):
             note_ids.add(note['id'])
     if sum(len(t['pages']) for t in tracks) > MAX_PAGES:
         raise CleanerError('A music set accepts at most 300 selected pages.')
-    if len(json.dumps(model).encode()) > MAX_MANIFEST:
+    try:
+        manifest = json_bytes(model)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise CleanerError('Invalid music-set details.') from exc
+    if len(manifest) > MAX_MANIFEST:
         raise CleanerError('Music-set details exceed the size limit.')
+    return manifest
 
 
 def note_rect(page, note):
@@ -148,27 +157,87 @@ def add_note(page, note):
     return annot
 
 
+def _relative_rect(rect, box):
+    return [(rect.x0 - box.x0) / box.width, (rect.y0 - box.y0) / box.height,
+            rect.width / box.width, rect.height / box.height]
+
+
+def _recover_note_crop(page, entries, edits):
+    """Keep the PDF's visible area as an editable crop around its original notes."""
+    visible = page.rect
+    box = pymupdf.Rect(visible)
+    for _, rect, _ in entries:
+        box |= rect
+    if box == visible:
+        return visible
+    x, y, width, height = _relative_rect(visible, box)
+    crop = [x, y, min(1, x + width), min(1, y + height)]
+    if not valid_crop(crop):
+        return visible
+    offset = page.cropbox_position
+    expanded = box * page.derotation_matrix
+    expanded += (offset.x, offset.y, offset.x, offset.y)
+    try:
+        page.set_cropbox(expanded)
+    except ValueError:
+        # A foreign or damaged annotation may extend beyond the physical page.
+        return visible
+    edits[str(page.number)] = dict(crop=crop)
+    return box
+
+
+def _cantus_note(annot):
+    if annot.type[0] != pymupdf.PDF_ANNOT_FREE_TEXT:
+        return None
+    subject = annot.info.get('subject', '')
+    if not subject.startswith(NOTE_PREFIX):
+        return None
+    try:
+        details = json.loads(subject[len(NOTE_PREFIX):], object_pairs_hook=_manifest_object)
+    except CleanerError:
+        # Duplicate fields leave print consent ambiguous. Keep the source intact.
+        return {'print': False}
+    except (ValueError, RecursionError):
+        details = {}
+    if not isinstance(details, dict):
+        details = {}
+    # A private setting in either representation takes precedence.
+    details['print'] = details.get('print', True) is True and bool(annot.flags & pymupdf.PDF_ANNOT_IS_PRINT)
+    return details
+
+
 def extract_notes(doc):
     notes = []
+    edits = {}
     for page in doc:
-        for annot in list(page.annots() or []):
-            subject = annot.info.get('subject', '')
-            if annot.type[0] != pymupdf.PDF_ANNOT_FREE_TEXT or not subject.startswith(NOTE_PREFIX):
+        entries = []
+        for annot in page.annots() or []:
+            details = _cantus_note(annot)
+            if details is None:
                 continue
             try:
-                details = json.loads(subject[len(NOTE_PREFIX):])
                 rect = annot.rect * page.rotation_matrix
-                box = page.rect
                 note = dict(id=uuid.uuid4().hex, page=page.number, text=annot.info.get('content', ''),
-                            scope=details['scope'], size=details['size'], rotation=(max(0, annot.rotation)-page.rotation)%360, print=bool(annot.flags & pymupdf.PDF_ANNOT_IS_PRINT),
-                            rect=[rect.x0 / box.width, rect.y0 / box.height, rect.width / box.width, rect.height / box.height])
+                            scope=details['scope'], size=details['size'], print=details['print'],
+                            rotation=(max(0, annot.rotation) - page.rotation) % 360,
+                            rect=_relative_rect(rect, page.rect | rect))
                 validate_note(note, len(doc))
             except (ValueError, KeyError, TypeError, CleanerError):
                 # Never destroy an annotation that we cannot safely reconstruct.
                 continue
+            entries.append((annot, rect, note))
+        if not entries:
+            continue
+        box = _recover_note_crop(page, entries, edits)
+        for annot, rect, note in entries:
+            note['rect'] = _relative_rect(rect, box)
+            try:
+                validate_note(note, len(doc))
+            except CleanerError:
+                continue
             notes.append(note)
             page.delete_annot(annot)
-    return notes
+    return notes, edits
 
 
 def asset_path(session, identity):
@@ -177,163 +246,231 @@ def asset_path(session, identity):
     return Path(session) / f'{identity}.pdf'
 
 
-def import_pdf(path, session):
-    doc, data = open_source(path)
+def store_asset(session, data, expected=None):
+    identity = digest(data)
+    if expected is not None and identity != expected:
+        raise CleanerError('A saved PDF failed its integrity check.')
+    path = asset_path(session, identity)
+    if path.is_file() and path.read_bytes() == data:
+        return path
+    # A cancelled import must never truncate a snapshot already in the project.
+    stream = NamedTemporaryFile(dir=session, suffix='.tmp', delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+
+
+def import_pdf(path, session, expected=None):
+    doc, data = open_source(path, expected)
     with doc:
-        notes = extract_notes(doc)
+        notes, edits = extract_notes(doc)
         if notes:
             data = doc.tobytes(garbage=3, deflate=True)
-        identity = digest(data)
-        asset_path(session, identity).write_bytes(data)
-        return dict(id=uuid.uuid4().hex, title=Path(path).stem, section='', source_name=Path(path).name,
-                    asset=identity, count=len(doc), pages=list(range(len(doc))), notes=notes)
+        track = imported_track(Path(path), store_asset(session, data), len(doc), notes)
+        if edits:
+            track['page_edits'] = edits
+        return track
 
 
-def check_assets(model, session):
-    validate_model(model)
-    total, seen = 0, {}
+def imported_track(source, asset, count, notes):
+    return dict(id=uuid.uuid4().hex, title=source.stem, section='', source_name=source.name,
+                asset=asset.stem, count=count, pages=list(range(count)), notes=notes)
+
+
+def _check_assets(model, session, existing_session=None, *, archive=None, collect_labels=False):
+    """Validate each distinct PDF once and use those bytes for archiving or label lookup."""
+    total, seen, labels = 0, {}, {}
     for track in model['tracks']:
         identity = track['asset']
-        path = asset_path(session, identity)
         if identity not in seen:
+            path = asset_path(session, identity)
+            if existing_session is not None and not path.is_file():
+                path = asset_path(existing_session, identity)
             doc, data = open_source(path, identity)
             with doc:
+                total += len(data)
+                if total > MAX_FILE_BYTES:
+                    raise CleanerError('Embedded PDFs exceed the 100 MB music-set limit.')
                 if len(doc) != track['count']:
                     raise CleanerError('PDF page count differs from saved music-set data.')
-            total += len(data)
+                if collect_labels:
+                    labels[identity] = read_labels(doc, data)
+            if archive is not None:
+                archive.writestr(f'assets/{identity}.pdf', data)
             seen[identity] = track['count']
         if seen[identity] != track['count']:
             raise CleanerError('Inconsistent page counts for the same PDF asset.')
-        if total > MAX_FILE_BYTES:
-            raise CleanerError('Embedded PDFs exceed the 100 MB music-set limit.')
+    return labels
 
 
 def encode_project(model, session):
-    check_assets(model, session)
+    manifest = validate_model(model)
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr('manifest.json', json.dumps(model, ensure_ascii=False).encode('utf-8'))
-        for identity in sorted({t['asset'] for t in model['tracks']}):
-            archive.writestr(f'assets/{identity}.pdf', asset_path(session, identity).read_bytes())
+        archive.writestr('manifest.json', manifest)
+        _check_assets(model, session, archive=archive)
     return stream.getvalue()
 
 
+def _read_project(path):
+    return read_limited(path, MAX_FILE_BYTES + 4 * MAX_MANIFEST, 'Music-set archive exceeds the size limit.')
+
+
 def load_project(path, session):
-    path = Path(path)
-    if path.stat().st_size > MAX_FILE_BYTES + 4 * MAX_MANIFEST:
-        raise CleanerError('Music-set archive exceeds the size limit.')
-    data = path.read_bytes()
+    data = _read_project(Path(path))
+    try:
+        model = _decode_project(data, session)
+    except (zipfile.BadZipFile, ValueError, RecursionError) as exc:
+        raise CleanerError('Invalid or damaged music-set archive.') from exc
+    _check_assets(model, session)
+    return model, digest(data)
+
+
+def _manifest_object(pairs):
+    # Duplicate keys could silently change the print setting of a private note.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise CleanerError('Duplicate field in the music-set manifest.')
+    return fields
+
+
+def _decode_project(data, session):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         infos = archive.infolist()
-        if len(infos) > 301 or len({i.filename for i in infos}) != len(infos):
+        names = {i.filename for i in infos}
+        if len(infos) > 301 or len(names) != len(infos):
             raise CleanerError('Invalid or duplicate archive entries.')
+        if 'manifest.json' not in names:
+            raise CleanerError('Missing music-set manifest.')
         if any(i.flag_bits & 1 for i in infos) or sum(i.file_size for i in infos) > MAX_FILE_BYTES + MAX_MANIFEST:
             raise CleanerError('Encrypted or oversized music-set archive.')
         if archive.getinfo('manifest.json').file_size > MAX_MANIFEST:
             raise CleanerError('Music-set details exceed the size limit.')
-        model = json.loads(archive.read('manifest.json'))
+        model = json.loads(archive.read('manifest.json'), object_pairs_hook=_manifest_object)
         validate_model(model)
         model['version'] = 2
         expected = {'manifest.json'} | {f'assets/{t["asset"]}.pdf' for t in model['tracks']}
-        if {i.filename for i in infos} != expected:
+        if names != expected:
             raise CleanerError('Unexpected or missing archive entries.')
         # No extractall: archive paths are never used as filesystem paths.
         for identity in {t['asset'] for t in model['tracks']}:
             pdf = archive.read(f'assets/{identity}.pdf')
-            if digest(pdf) != identity:
-                raise CleanerError('A saved PDF failed its integrity check.')
-            asset_path(session, identity).write_bytes(pdf)
-    check_assets(model, session)
-    return model, digest(data)
+            store_asset(session, pdf, identity)
+    return model
 
 
-def save_project(data, destination, expected, root):
-    if expected is None:
-        return publish(data, destination, [], root)
-    destination = Path(destination)
-    if not destination.is_file() or digest(destination.read_bytes()) != expected:
-        raise CleanerError('The saved project changed outside the app. Use Save As to keep both versions.')
-    staging = destination.parent / f'.{root.name}.pdf.tmp'
-    (root / 'staging.json').write_text(json.dumps(str(staging)))
+def _verify_project(destination, expected):
+    if destination.is_symlink():
+        raise CleanerError('Saving here would replace a symbolic link. Use Save As to create a separate project.')
+    message = 'The saved project changed outside the app. Use Save As to keep both versions.'
     try:
-        with staging.open('xb') as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if digest(destination.read_bytes()) != expected:
-            raise CleanerError('The saved project changed outside the app. Use Save As.')
-        stat = staging.stat()
-        (root / 'publishing.json').write_text(json.dumps(dict(path=str(destination), inode=[stat.st_dev, stat.st_ino])))
-        os.replace(staging, destination)
-        return str(destination)
-    finally:
-        staging.unlink(missing_ok=True)
+        before = destination.lstat()
+        actual = digest(_read_project(destination))
+        after = destination.lstat()
+    except (OSError, CleanerError) as exc:
+        raise CleanerError(message) from exc
+    if (actual != expected or not os.path.samestat(before, after) or
+            before.st_mtime_ns != after.st_mtime_ns or destination.is_symlink()):
+        raise CleanerError(message)
 
 
-def prepare_track(track, session, private=False):
+def save_project(data, destination, expected, root, *, project_hash=None):
+    if expected is None:
+        return publish(data, destination, [], root, project_hash=project_hash)
+    destination = Path(destination)
+    _verify_project(destination, expected)
+    with staged_output(data, destination.parent, root, project_hash=project_hash) as commit:
+        commit(destination, verify_current=lambda path: _verify_project(path, expected))
+    return str(destination)
+
+
+def _exclude_private_annotations(doc, selected):
+    """Older snapshots can contain notes that could not be reconstructed."""
+    for index in selected:
+        page = doc[index]
+        for annot in list(page.annots()):
+            details = _cantus_note(annot)
+            if details is not None and not details['print']:
+                page.delete_annot(annot)
+
+
+def prepare_track(track, session, private=False, *, pages=None):
+    selected = set(track['pages'] if pages is None else pages)
     doc, _ = open_source(asset_path(session, track['asset']), track['asset'])
     try:
+        if not private:
+            _exclude_private_annotations(doc, selected)
         for note in track['notes']:
-            if private or note['print']:
+            if note['page'] in selected and (private or note['print']):
                 add_note(doc[note['page']], note)
-        apply_geometry(doc, track)
+        apply_geometry(doc, track, selected)
         return doc
     except Exception:
         doc.close()
         raise
 
 
+def _export_labels(model, plan, options, source_labels):
+    if not options['numbers']:
+        sources = ((source_labels[track['asset']], track['pages'], song['start'])
+                   for track, song in zip(model['tracks'], plan['songs']))
+        return mapped_labels(plan['total'], sources)
+    start = options['number_from'] - 1
+    labels = []
+    if start:
+        labels.append(dict(startpage=0, style='/D', firstpagenum=1, prefix=b'PDF '))
+    labels.append(dict(startpage=start, style='/D', firstpagenum=options['number_start'], prefix=b''))
+    return labels
+
+
 def export_pdf(model, session, send):
-    check_assets(model, session)
+    validate_model(model)
     if not model['tracks']:
         raise CleanerError('Add at least one song.')
     options, plan = export_options(model), layout_plan(model)
-    with ExitStack() as stack:
-        result = stack.enter_context(pymupdf.open())
+    source_labels = _check_assets(model, session, collect_labels=not options['numbers'])
+    labels = _export_labels(model, plan, options, source_labels)
+    with pymupdf.open() as result:
         add_front_matter(result, model, plan)
-        sources, toc, section = [], [], None
+        toc, section = [], None
         for index, track in enumerate(model['tracks']):
-            doc = stack.enter_context(prepare_track(track, session))
-            original_toc = doc.get_toc()
-            doc.select(track['pages'])
-            if plan['songs'][index]['blank']:
-                result.new_page(width=doc[0].rect.width, height=doc[0].rect.height)
-            mapping = {old + 1: new + 1 for new, old in enumerate(track['pages'])}
-            offset = len(result)
+            offset = plan['songs'][index]['start']
             if track['section'] and track['section'] != section:
-                toc.append([1, track['section'], offset + 1])
+                toc.append((1, track['section'], offset + 1, None))
             section = track['section']
             level = 2 if section else 1
-            toc.append([level, track['title'] or track['source_name'], offset + 1])
-            previous = 0
-            for depth, title, page in original_toc:
-                if page in mapping:
-                    depth = min(depth, previous + 1)
-                    toc.append([depth + level, title, offset + mapping[page]])
-                    previous = depth
-            result.insert_pdf(doc, annots=True, links=True)
-            # Verify copied pages before intentional numbering/flattening.
-            with pymupdf.open() as segment:
-                segment.insert_pdf(result, from_page=offset, to_page=len(result)-1)
-                verify_pages(segment, [(doc, 0, len(doc)-1)], send)
-            sources.append(doc)
+            toc.append((level, track['title'] or track['source_name'], offset + 1, None))
+            with prepare_track(track, session) as doc:
+                toc.extend(mapped_toc(source_bookmarks(doc), track['pages'], offset, level))
+                doc.select(track['pages'])
+                if plan['songs'][index]['blank']:
+                    result.new_page(width=doc[0].rect.width, height=doc[0].rect.height)
+                insert_pages(result, doc, 0, len(doc)-1)
+                verify_pages(result, [(doc, 0, len(doc)-1)], send, offset=offset)
+                if model['kind'] == 'practice':
+                    result.set_metadata(doc.metadata)
             send(['progress', 'Preparing songs', index + 1, len(model['tracks'])])
-        result.set_toc(toc)
-        add_contents_links(result, model, plan)
-        if model['kind'] == 'practice':
-            result.set_metadata(sources[0].metadata)
-        else:
+        set_bookmarks(result, toc)
+        set_labels(result, labels)
+        add_contents_links(result, plan)
+        if model['kind'] == 'service':
             result.set_metadata(dict(title=model['title'], creator='Cantus PDF'))
         add_page_numbers(result, options)
         if options['flatten']:
-            before_doc = stack.enter_context(pymupdf.open(stream=result.tobytes(), filetype='pdf'))
-            result.bake(annots=True, widgets=False)
-            for index, page in enumerate(result):
-                before = before_doc[index].get_pixmap(alpha=False).samples
-                after = page.get_pixmap(alpha=False).samples
-                # Baking FreeText may change edge antialiasing very slightly.
-                if len(after) != len(before) or sum(abs(a-b) for a,b in zip(after,before)) / max(1,len(after)) > .5:
-                    raise CleanerError(f'Page {index+1}: print-copy appearance verification failed.')
+            with pymupdf.open(stream=result.tobytes(), filetype='pdf') as before_doc:
+                prepare_comment_icons(result)
+                result.bake(annots=True, widgets=False)
+                for index, page in enumerate(result):
+                    before = before_doc[index].get_pixmap(alpha=False).samples
+                    after = page.get_pixmap(alpha=False).samples
+                    # Baking FreeText may change edge antialiasing very slightly.
+                    if len(after) != len(before) or sum(abs(a-b) for a,b in zip(after,before)) / max(1,len(after)) > .5:
+                        raise CleanerError(f'Page {index+1}: print-copy appearance verification failed.')
         if options['image_quality'] != 'Original':
             dpi = 300 if options['image_quality'].startswith('300') else 150
             send(['progress', 'Reducing scan images', 0, 1])
@@ -345,7 +482,9 @@ def export_pdf(model, session, send):
             if len(smaller) < len(data):
                 data = smaller
         with pymupdf.open(stream=data, filetype='pdf') as check:
-            verify_pages(check, [(result, 0, len(result)-1)], send)
+            verify_pages(check, [(result, 0, len(result)-1)], send, toc=toc)
+            verify_labels(check, data, labels)
+            verify_navigation(check, plan, options)
         return data
 
 
@@ -383,46 +522,59 @@ def import_image(path, session):
     path = Path(path)
     if path.suffix.lower() not in ('.png', '.jpg', '.jpeg'):
         raise CleanerError('Images must be PNG or JPEG.')
-    if not 0 < path.stat().st_size <= MAX_FILE_BYTES:
-        raise CleanerError('Image exceeds 100 MB.')
-    data = path.read_bytes()
+    data = read_limited(path, MAX_FILE_BYTES, 'Image exceeds 100 MB.')
     width, height = image_dimensions(data)
     if width <= 0 or height <= 0 or width * height > 40_000_000:
         raise CleanerError('Invalid image or image exceeds 40 megapixels.')
     with pymupdf.open(stream=data, filetype=path.suffix.lstrip('.')) as image:
         data = image.convert_to_pdf()
-    identity = digest(data)
-    asset_path(session, identity).write_bytes(data)
-    track = import_pdf(asset_path(session, identity), session)
-    track.update(title=path.stem, source_name=path.name)
-    return track
+    asset = store_asset(session, data)
+    doc, _ = open_source(asset, asset.stem)
+    with doc:
+        return imported_track(path, asset, len(doc), [])
 
 
 def run_library(options, root, send):
     operation, session = options['operation'], options['session']
     if operation == 'library_import':
         tracks, errors = [], []
+        expected = options.get('expected_hash')
+        if expected is not None and len(options['paths']) != 1:
+            raise CleanerError('A verified transfer requires exactly one PDF.')
         for i, path in enumerate(options['paths']):
             try:
-                tracks.append(import_image(path, session) if Path(path).suffix.lower() in ('.png', '.jpg', '.jpeg') else import_pdf(path, session))
+                if expected is None and Path(path).suffix.lower() in ('.png', '.jpg', '.jpeg'):
+                    tracks.append(import_image(path, session))
+                else:
+                    tracks.append(import_pdf(path, session, expected))
             except Exception as exc:
                 errors.append(f'{Path(path).name}: {exc}')
             send(['progress', 'Copying PDFs', i + 1, len(options['paths'])])
         if options.get('current_model') is not None:
             candidate = dict(options['current_model'])
-            candidate['tracks'] = tracks if options.get('replace') else candidate['tracks'] + tracks
-            check_assets(candidate, session)
+            candidate['tracks'] = candidate['tracks'] + tracks
+            validate_model(candidate)
+            _check_assets(candidate, session, options.get('existing_session'))
         return dict(tracks=tracks, errors=errors, outputs=[])
     if operation == 'library_open':
         model, fingerprint = load_project(options['path'], session)
         return dict(model=model, project_hash=fingerprint, outputs=[])
+    if operation == 'library_preview_page':
+        path = Path(session) / ('export-original.pdf' if options.get('original') else 'export-preview.pdf')
+        with pymupdf.open(path) as doc:
+            page = doc[options['page']]
+            scale = min(options.get('width', 700)/page.rect.width, options.get('height', 800)/page.rect.height, 4)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+            return dict(image=base64.b64encode(pix.tobytes('png')).decode(), outputs=[])
     model = options['model']
-    validate_model(model)
+    if operation in ('library_crop_page', 'library_auto_crop', 'library_thumbnails', 'library_render'):
+        validate_model(model)
     if operation in ('library_crop_page', 'library_auto_crop'):
         track = model['tracks'][options['track']]
         # Work in original displayed coordinates, before project crop/rotation.
         original = dict(track, page_edits={})
-        with prepare_track(original, session, private=True) as doc:
+        pages = [options['page']] if operation == 'library_crop_page' else options['pages']
+        with prepare_track(original, session, private=True, pages=pages) as doc:
             if operation == 'library_crop_page':
                 page = doc[options['page']]
                 scale = min(650/page.rect.width, 650/page.rect.height)
@@ -446,7 +598,7 @@ def run_library(options, root, send):
                     pad=max(2,round(12*scale))
                     crop=[max(0,left-pad)/pix.width,max(0,top-pad)/pix.height,
                           min(pix.width,right+pad+1)/pix.width,min(pix.height,bottom+pad+1)/pix.height]
-                    if crop[2]-crop[0]<.05 or crop[3]-crop[1]<.05:
+                    if not valid_crop(crop):
                         crop=[0,0,1,1]
                 crops[str(index)]=crop
                 send(['progress','Finding white margins',i+1,len(options['pages'])])
@@ -456,7 +608,7 @@ def run_library(options, root, send):
         if options.get('uncropped'):
             track=dict(track,page_edits={key:dict(rotation=edit.get('rotation',0)) for key,edit in track.get('page_edits',{}).items()})
         images = []
-        with prepare_track(track, session, private=True) as doc:
+        with prepare_track(track, session, private=True, pages=options['pages']) as doc:
             for index in options['pages']:
                 page = doc[index]
                 scale = min((150 if options.get('uncropped') else 110) / page.rect.width, (200 if options.get('uncropped') else 140) / page.rect.height)
@@ -465,33 +617,31 @@ def run_library(options, root, send):
         return dict(images=images, outputs=[])
     if operation == 'library_preview':
         data = export_pdf(model, session, send)
-        path = Path(session) / 'export-preview.pdf'
-        path.write_bytes(data)
-        baseline = data
+        folder = Path(options['preview_dir'])
+        (folder / 'export-preview.pdf').write_bytes(data)
+        original_size = len(data)
         if export_options(model)['image_quality'] != 'Original':
             original = dict(model, export_options=dict(export_options(model), image_quality='Original'))
             baseline = export_pdf(original, session, send)
-        (Path(session) / 'export-original.pdf').write_bytes(baseline)
+            (folder / 'export-original.pdf').write_bytes(baseline)
+            original_size = len(baseline)
         with pymupdf.open(stream=data, filetype='pdf') as doc:
-            return dict(pages=len(doc), size=len(data), original_size=len(baseline), outputs=[])
-    if operation == 'library_preview_page':
-        with pymupdf.open(Path(session) / ('export-original.pdf' if options.get('original') else 'export-preview.pdf')) as doc:
-            page=doc[options['page']]
-            scale=min(options.get('width',700)/page.rect.width, options.get('height',800)/page.rect.height,4)
-            pix=page.get_pixmap(matrix=pymupdf.Matrix(scale,scale),alpha=False)
-            return dict(image=base64.b64encode(pix.tobytes('png')).decode(), outputs=[])
+            return dict(pages=len(doc), size=len(data), original_size=original_size, outputs=[])
     if operation == 'library_render':
         track = model['tracks'][options['track']]
         page_index = options['page']
-        with prepare_track(track, session, private=True) as doc:
+        with prepare_track(track, session, private=True, pages=[page_index]) as doc:
             page = doc[page_index]
             scale = min(options.get('width', 700) / page.rect.width, options.get('height', 800) / page.rect.height, 2)
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
             return dict(image=base64.b64encode(pix.tobytes('png')).decode(), width=pix.width, height=pix.height, outputs=[])
     if operation == 'library_save':
         data = encode_project(model, session)
-        path = save_project(data, options['destination'], options.get('expected'), root)
-        return dict(outputs=[path], project_hash=digest(data))
+        # Cancellation can interrupt publication before report.json is written.
+        fingerprint = digest(data)
+        path = save_project(data, options['destination'], options.get('expected'), root,
+                            project_hash=fingerprint)
+        return dict(outputs=[path], project_hash=fingerprint)
     if operation == 'library_export':
         data = export_pdf(model, session, send)
         path = publish(data, options['destination'], [], root)

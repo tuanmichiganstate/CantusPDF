@@ -1,9 +1,13 @@
 import pytest
-from preview_cleaner.ui_helpers import format_pdf_date, page_number, result_notice
+from preview_cleaner.ui_helpers import count_label, format_pdf_date, result_notice
 
-@pytest.mark.parametrize('value,expected', [('4',3),('999',9),('-2',0),('abc',2),('',2)])
-def test_page_entry_clamps_or_preserves(value, expected):
-    assert page_number(value, 10, 2) == expected
+
+def test_count_labels():
+    assert count_label(0) == '0 pages'
+    assert count_label(1) == '1 page'
+    assert count_label(2, 'song') == '2 songs'
+    assert count_label(1, 'output page') == '1 output page'
+
 
 @pytest.mark.parametrize('value,expected', [
     ('D:20261001120000Z','01 Oct 2026, 12:00:00 UTC+0000'),

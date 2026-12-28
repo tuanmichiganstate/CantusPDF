@@ -1,21 +1,23 @@
 """Prepare workspace and shared Qt visual components."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pymupdf
 from PySide6.QtCore import Qt, QTimer, Signal, QRectF
-from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPen, QPixmap, QKeySequence
+from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QFileDialog, QFrame, QGraphicsScene,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsScene,
     QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
     QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .core import PasswordNeeded, open_pdf, printing_allowed, read_pdf, save_new
+from .core import CleanerError, PasswordNeeded, open_pdf, printing_allowed, read_pdf, save_new, sha256, validate_target
 from .jobs import CleaningJob
-from .ui_helpers import result_notice
+from .qt_common import DeferredDrops, choose_save, warn
+from .ui_helpers import count_label, result_notice
 
 STYLE = """
 QWidget { color: #263f38; font-family: 'Helvetica Neue'; font-size: 13px; }
@@ -39,7 +41,6 @@ QPushButton#primary:hover { background: #7d2c15; }
 QPushButton#primary:disabled { background: #dfd9cf; color: #85877d; border-color: #dfd9cf; }
 QPushButton#quiet { background: transparent; border: none; padding: 7px 10px; }
 QPushButton#quiet:hover { background: #e8e7dc; }
-QPushButton#active { background: transparent; border: none; border-bottom: 2px solid #994128; border-radius: 0; font-weight: 600; padding: 17px 12px; }
 QLineEdit, QAbstractSpinBox, QPlainTextEdit { background: #fffdf8; color: #263f38; border: 1px solid #d5d1c5; border-radius: 4px; padding: 7px; selection-background-color: #2e6253; selection-color: #ffffff; }
 QLineEdit:focus, QAbstractSpinBox:focus { border-color: #2e6253; }
 QCheckBox { spacing: 8px; }
@@ -66,6 +67,20 @@ def button(text, callback, name=None):
     if name:
         widget.setObjectName(name)
     return widget
+
+
+def show_text_details(parent, title, contents, height):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    dialog.resize(650, height)
+    layout = QVBoxLayout(dialog)
+    text = QPlainTextEdit()
+    text.setReadOnly(True)
+    text.setPlainText(contents)
+    layout.addWidget(text)
+    layout.addWidget(button('Close', dialog.accept))
+    dialog.exec()
+    dialog.deleteLater()
 
 
 class Emblem(QWidget):
@@ -114,19 +129,28 @@ class ScoreView(QGraphicsView):
     def __init__(self):
         super().__init__()
         self.setScene(QGraphicsScene(self))
-        self.fit_mode = True
+        self.fit_mode = 'page'
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
     def fit(self):
-        self.fit_mode = True
+        self.fit_mode = 'page'
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         if self.scene().items():
             self.fitInView(self.scene().itemsBoundingRect().adjusted(-12, -12, 12, 12), Qt.AspectRatioMode.KeepAspectRatio)
 
+    def fit_width(self):
+        self.fit_mode = 'width'
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        width = self.scene().itemsBoundingRect().width()
+        if width and self.viewport().width() > 24:
+            factor = (self.viewport().width() - 24) / (width * self.transform().m11())
+            self.scale(factor, factor)
+
     def zoom(self, amount):
-        self.fit_mode = False
+        self.fit_mode = None
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         current = self.transform().m11()
@@ -135,14 +159,14 @@ class ScoreView(QGraphicsView):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.fit_mode:
+        if self.fit_mode == 'width':
+            self.fit_width()
+        elif self.fit_mode == 'page':
             self.fit()
 
 
 class PreviewPane(QFrame):
-    open_requested = Signal()
-
-    def __init__(self, title, original=False):
+    def __init__(self, title, original=False, expand=None):
         super().__init__()
         self.setObjectName('paper')
         layout = QVBoxLayout(self)
@@ -158,7 +182,11 @@ class PreviewPane(QFrame):
         self.zoom_in = button('+', lambda: self.view.zoom(1.2), 'quiet')
         self.zoom_in.setAccessibleName('Zoom in ' + title)
         self.fit_button = button('Fit', lambda: self.view.fit(), 'quiet')
-        for control in (self.zoom_out, self.zoom_in, self.fit_button):
+        self.controls = [self.zoom_out, self.zoom_in, self.fit_button]
+        if expand:
+            self.expand_button = button('Expand', expand, 'quiet')
+            self.controls.append(self.expand_button)
+        for control in self.controls:
             header.addWidget(control)
             control.setEnabled(False)
             control.hide()
@@ -181,14 +209,15 @@ class PreviewPane(QFrame):
         content.addStretch()
         self.stack.addWidget(empty)
         self.view = ScoreView()
+        if expand:
+            self.view.double_clicked.connect(expand)
         self.stack.addWidget(self.view)
 
-    def display(self, document, page=0):
-        for control in (self.zoom_out, self.zoom_in, self.fit_button):
+    def display(self, document, page=0, *, keep_position=False):
+        offset = self.view.verticalScrollBar().value() if keep_position else 0
+        for control in self.controls:
             control.setEnabled(document is not None)
             control.setVisible(document is not None)
-        if hasattr(self, 'expand_button'):
-            self.expand_button.setVisible(document is not None)
         self.view.scene().clear()
         if document is None:
             self.stack.setCurrentIndex(0)
@@ -199,15 +228,73 @@ class PreviewPane(QFrame):
         pix = source.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
         image = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
         self.view.scene().addPixmap(QPixmap.fromImage(image))
+        # Qt otherwise retains the largest scene extent of all previous pages.
+        self.view.scene().setSceneRect(self.view.scene().itemsBoundingRect())
         self.stack.setCurrentIndex(1)
-        self.view.fit()
-        QTimer.singleShot(0, self.view.fit)
+        if self.view.fit_mode == 'width':
+            self.view.fit_width()
+            self.view.verticalScrollBar().setValue(offset)
+        else:
+            self.view.fit()
+
+
+class ExpandedViewer(QDialog):
+    def __init__(self, owner, source):
+        super().__init__(owner)
+        self.owner = owner
+        self.setWindowTitle('Inspect page — Cantus PDF')
+        self.resize(1000, 800)
+        root = QVBoxLayout(self)
+        row = QHBoxLayout()
+        self.source = QComboBox()
+        self.source.addItems(['Original PDF', 'Printable copy'])
+        self.set_printable(owner.output is not None)
+        self.source.setCurrentIndex(source)
+        row.addWidget(self.source)
+        row.addWidget(button('←', lambda: self.go(-1), 'quiet'))
+        self.number = QSpinBox()
+        self.number.setRange(1, len(owner.original))
+        self.number.setValue(owner.page + 1)
+        row.addWidget(self.number)
+        row.addWidget(label(f'of {len(owner.original)}', 'muted'))
+        row.addWidget(button('→', lambda: self.go(1), 'quiet'))
+        row.addStretch()
+        self.pane = PreviewPane('Page inspection')
+        row.addWidget(button('Fit width', self.pane.view.fit_width, 'quiet'))
+        row.addWidget(button('Close', self.accept))
+        root.addLayout(row)
+        root.addWidget(self.pane, 1)
+        self.source.currentIndexChanged.connect(lambda _: self.render(keep_position=True))
+        self.number.valueChanged.connect(self.render)
+        self.render()
+        for key, step in [('Left', -1), ('Right', 1)]:
+            action = QAction(self)
+            action.setShortcut(QKeySequence(key))
+            action.triggered.connect(lambda _, delta=step: self.go(delta))
+            self.addAction(action)
+
+    def set_printable(self, available):
+        if not available and self.source.currentIndex() == 1:
+            self.source.setCurrentIndex(0)
+        self.source.model().item(1).setEnabled(available)
+
+    def render(self, *_, keep_position=False):
+        document = (self.owner.original, self.owner.output)[self.source.currentIndex()]
+        self.pane.display(document, self.number.value() - 1, keep_position=keep_position)
+
+    def go(self, delta):
+        self.number.setValue(self.number.value() + delta)
 
 
 class PrepareWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, shell):
         super().__init__()
+        self.shell = shell
+        self.drops = DeferredDrops(self, multiple=True)
+        self.drops.ready.connect(self.open_paths)
         self.path = self.data = self.original = self.output = self.result = self.job = None
+        self.viewer = None
+        self.saved_copy = None
         self.password = ''
         self.page = 0
         self.setWindowTitle('Cantus PDF')
@@ -298,10 +385,10 @@ class PrepareWindow(QMainWindow):
         center.addWidget(self.notice)
         previews = QHBoxLayout()
         previews.setSpacing(16)
-        self.panes = [PreviewPane('Original PDF', True), PreviewPane('Printable copy')]
+        self.panes = [PreviewPane('Original PDF', original=True, expand=lambda: self.expand(0)),
+                      PreviewPane('Printable copy', expand=lambda: self.expand(1))]
         for pane in self.panes:
             previews.addWidget(pane, 1)
-        self.panes[0].open_requested.connect(self.choose_file)
         center.addLayout(previews, 1)
         nav = QHBoxLayout()
         self.previous = button('← Previous', lambda: self.go(-1), 'quiet')
@@ -336,22 +423,22 @@ class PrepareWindow(QMainWindow):
         self.target.textChanged.connect(self.invalidate)
         self.remove.toggled.connect(self.invalidate)
         self.page_input.valueChanged.connect(lambda value: self.set_page(value - 1))
-        for sequence, callback in ((QKeySequence.StandardKey.Open, self.choose_file), (QKeySequence.StandardKey.Save, self.save)):
-            action = QAction(self)
-            action.setShortcut(sequence)
-            action.triggered.connect(callback)
-            self.addAction(action)
-
-    def about(self):
-        QMessageBox.information(self, 'Cantus PDF',
-            'Prepare, annotate and arrange music PDFs. All processing stays on your Mac.')
 
     def choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Open PDF', '', 'PDF documents (*.pdf)')
-        if path:
-            self.load_path(Path(path))
+        previous = self.original
+        paths, _ = QFileDialog.getOpenFileNames(self, 'Open PDFs', '', 'PDF documents (*.pdf)')
+        if not self.shell.closing and self.original is previous:
+            self.open_paths(paths)
+
+    def open_paths(self, paths):
+        if len(paths) == 1:
+            self.load_path(Path(paths[0]))
+        elif paths:
+            self.shell.open_batch(paths)
 
     def load_path(self, path, password=None):
+        if self.shell.closing:
+            return False
         document = None
         try:
             data = read_pdf(path)
@@ -361,17 +448,18 @@ class PrepareWindow(QMainWindow):
             except PasswordNeeded:
                 if password is not None:
                     raise
+                previous = self.original
                 supplied, accepted = QInputDialog.getText(self, 'PDF password', 'Opening password:', QLineEdit.EchoMode.Password)
-                if not accepted:
+                if not accepted or self.shell.closing or self.original is not previous:
                     return False
                 document = open_pdf(data, supplied)
             self.cancel(quiet=True)
             self.close_documents()
             self.path, self.data, self.password, self.original = Path(path), data, supplied, document
-            self.result = None
+            self.result = self.saved_copy = None
             self.page = 0
             self.file_label.setText(self.path.name)
-            self.document_info.setText(f'{len(document)} pages · {len(data) / 1024:,.0f} KB')
+            self.document_info.setText(f'{count_label(len(document))} · {len(data) / 1024:,.0f} KB')
             self.security.setText('Source: printable.\nExisting security is retained in the new copy.' if printing_allowed(document) else 'Source: print-restricted.\nThe new copy enables printing and removes encryption, opening passwords and other restrictions.')
             self.status.setText('Ready to preview · Original unchanged')
             self.render()
@@ -388,7 +476,7 @@ class PrepareWindow(QMainWindow):
         self.cancel(quiet=True)
         if self.output is not None:
             self.output.close()
-        self.output = self.result = None
+        self.output = self.result = self.saved_copy = None
         self.panes[1].display(None)
         self.notice.hide()
         self.status.setText('Options changed · Preview again before saving' if self.original is not None else 'Ready')
@@ -397,8 +485,14 @@ class PrepareWindow(QMainWindow):
     def process(self):
         if self.data is None or self.job is not None:
             return
-        if self.remove.isChecked() and not self.target.text().strip():
-            self.error('Overlay text required', 'Enter the overlay text, or turn off overlay removal.')
+        if self.remove.isChecked():
+            try:
+                validate_target(self.target.text())
+            except CleanerError as exc:
+                self.error('Invalid overlay text', exc)
+                return
+        if not self.shell.acquire():
+            self.status.setText('Another PDF task is running. Finish or cancel it first.')
             return
         self.invalidate()
         try:
@@ -413,10 +507,13 @@ class PrepareWindow(QMainWindow):
             self.error('Could not start processing', exc)
 
     def poll_job(self):
-        if self.job is None:
+        job = self.job
+        if job is None:
             return
         try:
-            for message in self.job.poll():
+            for message in job.poll():
+                if self.job is not job:
+                    return
                 if message[0] == 'progress':
                     phase, current, total = message[1:]
                     self.status.setText(f'{phase.capitalize()} · Page {current + 1} of {total}')
@@ -424,15 +521,21 @@ class PrepareWindow(QMainWindow):
                     raise RuntimeError(message[1])
                 elif message[0] == 'done':
                     result = message[1]
-                    self.job = None
                     self.timer.stop()
                     self.progress.hide()
+                    # Hiding the progress bar can dispatch events that invalidate this preview.
+                    if self.job is not job:
+                        return
                     output = open_pdf(result.pdf_bytes, self.password)
                     self.output, self.result = output, result
+                    self.job = None
                     self.status.setText('Review needed · Unsupported content remains' if result.report['unsupported_pages'] else 'Verified printable copy ready · Review before saving')
                     self.render()
                     self.update_controls()
+                    return
         except Exception as exc:
+            if self.job is not None and self.job is not job:
+                return
             self.cancel(quiet=True)
             self.error('Processing failed', exc)
 
@@ -448,6 +551,8 @@ class PrepareWindow(QMainWindow):
 
     def update_controls(self):
         loaded, busy = self.original is not None, self.job is not None
+        if self.viewer is not None:
+            self.viewer.set_printable(self.output is not None)
         self.document_info.setVisible(loaded)
         self.security.setVisible(loaded)
         self.navigation.setVisible(loaded)
@@ -488,61 +593,115 @@ class PrepareWindow(QMainWindow):
         if self.result is None:
             raise RuntimeError('Preview and verify the PDF before saving.')
         save_new(path, self.result.pdf_bytes, self.path)
+        self.saved_copy = Path(path)
         self.status.setText(f'Saved {Path(path).name} · Original unchanged')
+
+    def choose_output(self, title, suggested, suffix):
+        # A native dialog can run events that replace or invalidate the verified result.
+        result = self.result
+        path = choose_save(self, title, suggested, suffix)
+        if not path or self.shell.closing:
+            return
+        if self.result is not result:
+            self.status.setText('Preview changed. Review the current PDF before saving again.')
+            return
+        return Path(path)
 
     def save(self):
         if self.result is None:
+            return False
+        suggested = self.path.with_name(self.path.stem + '-printable.pdf')
+        path = self.choose_output('Save printable copy', suggested, 'pdf')
+        if not path:
+            return False
+        try:
+            self.save_to(path)
+            return True
+        except Exception as exc:
+            self.error('Could not save copy', exc)
+            return False
+
+    def handoff(self, kind='practice'):
+        if not self.path:
             return
-        path, _ = QFileDialog.getSaveFileName(self, 'Save printable copy', str(self.path.with_name(self.path.stem + '-printable.pdf')), 'PDF documents (*.pdf)')
+        if self.job is not None:
+            self.status.setText('Finish or cancel the preview before sending this PDF.')
+            return
+        if self.result is not None:
+            if not self.saved_copy or not self.saved_copy.is_file():
+                target = self.shell.music[kind]
+                revision = target.revision
+                if not self.save():
+                    return
+                if target.revision != revision:
+                    self.status.setText('Copy saved. Destination project changed. Send the PDF again.')
+                    return
+            source = self.saved_copy
+            expected = self.result.report['output_sha256']
+        else:
+            source = self.path
+            expected = sha256(self.data)
+        self.shell.music_for(kind).add_paths([str(source)], expected_hash=expected)
+
+    def expand(self, source):
+        if self.viewer is not None or (self.original, self.output)[source] is None:
+            return
+        dialog = self.viewer = ExpandedViewer(self, source)
+        try:
+            dialog.showMaximized()
+            dialog.exec()
+        finally:
+            self.viewer = None
+            dialog.deleteLater()
+
+    def save_report(self):
+        if self.result is None:
+            return
+        path = self.choose_output('Save verification report', self.path.stem + '-report.json', 'json')
         if path:
             try:
-                self.save_to(Path(path))
+                save_new(path, json.dumps(self.result.report, indent=2).encode(), self.path)
             except Exception as exc:
-                self.error('Could not save copy', exc)
+                warn(self, exc)
 
     def show_details(self):
         if self.result is None:
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle('Verification details')
-        dialog.resize(650, 460)
-        layout = QVBoxLayout(dialog)
-        text = QPlainTextEdit()
-        text.setReadOnly(True)
         report = self.result.report
-        text.setPlainText(report['security_note'] + '\n\n' + '\n'.join(f"Page {r['page']}: {r['status']} — {r['reason']}" for r in report['pages']))
-        layout.addWidget(text)
-        layout.addWidget(button('Close', dialog.accept))
-        dialog.exec()
+        pages = '\n'.join(f"Page {r['page']}: {r['status']} — {r['reason']}" for r in report['pages'])
+        show_text_details(self, 'Verification details', report['security_note'] + '\n\n' + pages, 460)
 
     def dragEnterEvent(self, event):
-        urls = event.mimeData().urls()
-        if len(urls) == 1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).suffix.lower() == '.pdf':
-            event.acceptProposedAction()
+        self.drops.handle(event)
+
+    def dragMoveEvent(self, event):
+        self.drops.handle(event)
 
     def dropEvent(self, event):
-        urls = event.mimeData().urls()
-        if len(urls) != 1 or not urls[0].isLocalFile():
-            return
-        path = Path(urls[0].toLocalFile())
-        if not path.is_file() or path.suffix.lower() != '.pdf':
-            return
-        event.acceptProposedAction()
-        QTimer.singleShot(0, lambda: self.load_path(path))
+        self.drops.handle(event, drop=True)
 
     def error(self, title, error):
         self.status.setText(title + ' · ' + str(error))
         QMessageBox.warning(self, title, str(error))
 
     def close_documents(self):
+        if self.viewer is not None:
+            # Reject returns before the nested exec() unwinds. Stop updates immediately.
+            viewer, self.viewer = self.viewer, None
+            viewer.reject()
         for document in (self.original, self.output):
             if document is not None:
                 document.close()
         self.original = self.output = None
 
-    def closeEvent(self, event):
+    def shutdown(self):
+        self.drops.cancel()
         self.cancel(quiet=True)
         self.close_documents()
+        self.path = self.data = self.result = self.saved_copy = None
         self.password = ''
+
+    def closeEvent(self, event):
+        self.shutdown()
         event.accept()
 

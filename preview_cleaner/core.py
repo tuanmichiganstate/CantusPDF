@@ -7,6 +7,7 @@ The original file is never changed. Use only documents you may modify.
 from __future__ import annotations
 
 import io
+import json
 import math
 import os
 import re
@@ -17,6 +18,8 @@ from typing import Any, Callable
 
 import pymupdf
 from pypdf.generic import ArrayObject, ByteStringObject, TextStringObject, read_object
+
+from . import __version__
 
 MAX_FILE_BYTES = 100 * 1024 * 1024
 MAX_PAGES = 300
@@ -70,22 +73,31 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def read_pdf(path: str | Path) -> bytes:
-    path = Path(path).expanduser()
+def json_bytes(value) -> bytes:
+    """Use the same compact UTF-8 representation for size checks and storage."""
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+
+
+def read_limited(path: Path, limit: int, message: str) -> bytes:
+    """Bound the read even if the file grows after the initial size check."""
     if not path.is_file():
         raise CleanerError(f"Not a file: {path}")
-    if path.stat().st_size > MAX_FILE_BYTES:
-        raise CleanerError("This prototype accepts files up to 100 MB.")
+    if path.stat().st_size > limit:
+        raise CleanerError(message)
     with path.open("rb") as stream:
-        data = stream.read(MAX_FILE_BYTES + 1)
-    if len(data) > MAX_FILE_BYTES:
-        raise CleanerError("This prototype accepts files up to 100 MB.")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise CleanerError(message)
     return data
+
+
+def read_pdf(path: str | Path) -> bytes:
+    return read_limited(Path(path).expanduser(), MAX_FILE_BYTES, "PDF exceeds the 100 MB limit.")
 
 
 def open_pdf(data: bytes, password: str = "") -> pymupdf.Document:
     if len(data) > MAX_FILE_BYTES:
-        raise CleanerError("This prototype accepts files up to 100 MB.")
+        raise CleanerError("PDF exceeds the 100 MB limit.")
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
@@ -288,7 +300,7 @@ def _signed(doc: pymupdf.Document) -> bool:
     return False
 
 
-def _target(target: str) -> str:
+def validate_target(target: str) -> str:
     if not re.fullmatch(r"[A-Za-z][A-Za-z 0-9_-]{0,39}", target):
         raise CleanerError("Use an ASCII watermark label of 1-40 characters, such as Preview.")
     return target
@@ -301,7 +313,7 @@ def printing_allowed(doc: pymupdf.Document) -> bool:
 
 
 def analyze(data: bytes, target: str = "Preview", password: str = "") -> dict[str, Any]:
-    target = _target(target)
+    target = validate_target(target)
     with open_pdf(data, password) as doc:
         pages = []
         for page in doc:
@@ -324,7 +336,7 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
     Print-restricted inputs are decrypted in the copy. This also removes their
     opening password and other permission restrictions. Originals stay intact.
     """
-    target = _target(target) if remove_overlays else "Preview"
+    target = validate_target(target) if remove_overlays else "Preview"
     rows: list[PageResult] = []
     expected: list[Any] = []
     with open_pdf(data, password) as doc:
@@ -340,7 +352,6 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
                 progress("Analyzing", index, len(doc))
             page = doc[index]
             original_sig, candidates = text_fingerprint(page, target)
-            desired_sig, _ = text_fingerprint(page, target, omit_candidates=True)
             row = PageResult(index + 1, "no_candidate", len(candidates), candidates=candidates)
             expected.append(original_sig)
             if not remove_overlays:
@@ -354,9 +365,14 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
                 continue
             old_type, old_contents = doc.xref_get_key(page.xref, "Contents")
             try:
-                streams = [doc.xref_stream(x) for x in page.get_contents()]
-                if any(len(s) > MAX_CONTENT_BYTES for s in streams):
-                    raise UnsupportedContent("Content-stream size limit exceeded.")
+                streams = []
+                size = 0
+                for xref in page.get_contents():
+                    stream = doc.xref_stream(xref)
+                    size += len(stream) + int(bool(streams))  # newline between streams
+                    if size > MAX_CONTENT_BYTES:
+                        raise UnsupportedContent("Content-stream size limit exceeded.")
+                    streams.append(stream)
                 content = b"\n".join(streams)
                 patches = find_patches(content, target)
                 if len(patches) != len(candidates):
@@ -364,9 +380,13 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
                         "Visual candidates do not match isolated top-level text objects. "
                         "Nested forms, custom encodings, and mixed text objects are not edited."
                     )
-                revised = content
-                for start, end, replacement in sorted(patches, reverse=True):
-                    revised = revised[:start] + replacement + revised[end:]
+                desired_sig, _ = text_fingerprint(page, target, omit_candidates=True)
+                chunks = []
+                cursor = 0
+                for start, end, replacement in patches:
+                    chunks.extend((content[cursor:start], replacement))
+                    cursor = end
+                revised = b"".join(chunks + [content[cursor:]])
                 # A new page-local stream avoids changing a shared stream on other pages.
                 new_xref = doc.get_new_xref()
                 doc.update_object(new_xref, "<<>>")
@@ -420,7 +440,7 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
             if sig != expected_sig:
                 raise CleanerError(f"Saved-output text validation failed on page {index + 1}.")
     report = {
-        "app_version": "0.19.0", "target": target if remove_overlays else None, "page_count": len(rows),
+        "app_version": __version__, "target": target if remove_overlays else None, "page_count": len(rows),
         "remove_overlays": remove_overlays,
         "removed_count": removed, "pages_changed": sum(p.removed > 0 for p in rows),
         "unsupported_pages": [p.page for p in rows if p.status == "unsupported"],
@@ -451,16 +471,26 @@ def save_new(path: str | Path, data: bytes, source: str | Path | None = None) ->
         raise CleanerError("Choose a different output filename; the original is never overwritten.")
     if not path.parent.is_dir():
         raise CleanerError("The output folder does not exist.")
-    created = False
+    created = None
     try:
         with path.open("xb") as stream:
-            created = True
+            created = os.fstat(stream.fileno())
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if not os.path.samestat(created, path.lstat()):
+            raise CleanerError("The output was replaced while saving. Check the destination folder.")
     except FileExistsError as exc:
         raise CleanerError("That output file already exists. Choose a new filename.") from exc
+    except CleanerError:
+        raise
     except Exception as exc:
-        if created:
-            path.unlink(missing_ok=True)
+        if created is not None:
+            try:
+                if os.path.samestat(created, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup:
+                raise CleanerError(f"Could not save output: {exc}. Check {path}: {cleanup}") from exc
         raise CleanerError(f"Could not save output: {exc}") from exc

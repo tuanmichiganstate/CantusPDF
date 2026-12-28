@@ -1,10 +1,10 @@
 # Qt desktop architecture
 
-Qt is now the main interface in `run_app.py`, `python -m preview_cleaner`, and
-`CantusPDF.spec`. The release is a single **Cantus PDF.app**: copy it to
-Applications and double-click. No separate runtime installation, web server, or terminal is
-needed. PySide6 Essentials supplies the native UI; the PDF worker backend and
-portable `.pcset` format are unchanged.
+Both desktop builds use PySide6 Essentials and include their own Python runtime.
+macOS packages **Cantus PDF.app**. The Windows installer and portable folder
+include **CantusPDF.exe** and a separate **CantusPDFWorker.exe**. See the
+[Windows release procedure](WINDOWS_RELEASE.md) for the installer checks.
+Running `python -m preview_cleaner` without arguments opens the same interface.
 
 ## Implemented
 

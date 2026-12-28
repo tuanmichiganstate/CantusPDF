@@ -1,49 +1,63 @@
 """Persistent Qt notes and service-collection workspaces."""
 from copy import deepcopy
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import uuid
 
 from PySide6.QtCore import Qt, Signal, QTimer, QRectF
 from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QWidget, QDialog, QVBoxLayout, QHBoxLayout, QLineEdit,
     QPlainTextEdit, QCheckBox, QDoubleSpinBox, QComboBox, QListWidget, QListWidgetItem,
     QAbstractItemView, QTabWidget, QStackedWidget, QFormLayout, QScrollArea, QFileDialog, QMessageBox)
 from .qt_prepare import label, button, ScoreView, Emblem
-from .qt_common import JobRunner, image_from_result, warn, choose_save
-from .music_library import new_set, validate_model, validate_note, selected_pages, page_text
+from .qt_common import DeferredDrops, JobRunner, image_from_result, warn, choose_save
+from .core import CleanerError
+from .music_library import asset_path, new_set, validate_model, validate_note, selected_pages, page_text
 from .pdf_layout import map_rect, export_options
+from .ui_helpers import count_label
 
 
 class SongList(QListWidget):
     reordered = Signal()
     files = Signal(list)
 
-    def __init__(self):
+    def __init__(self, *, music=False, multiple=True):
         super().__init__()
+        self.drops = DeferredDrops(self, multiple=multiple, music=music, combine=True)
+        self.drops.ready.connect(self.files)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+            self.drops.handle(event)
         else:
             super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
         if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+            self.drops.handle(event)
         else:
             super().dragMoveEvent(event)
 
     def dropEvent(self, event):
         if event.mimeData().hasUrls():
-            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-            event.acceptProposedAction()
-            QTimer.singleShot(0, lambda: self.files.emit(paths))
+            self.drops.handle(event, drop=True)
         else:
-            super().dropEvent(event)
+            # Qt changes the current row while moving items. Reconcile only the final order.
+            blocked = self.blockSignals(True)
+            try:
+                super().dropEvent(event)
+            finally:
+                self.blockSignals(blocked)
             self.reordered.emit()
+
+    def checked_order(self, rows, key):
+        order = [self.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.count())]
+        if len(order) != len(rows) or set(order) != {row[key] for row in rows}:
+            return None
+        return order
 
 
 class NoteView(ScoreView):
@@ -64,8 +78,12 @@ class NoteView(ScoreView):
         return point.x() / self.rect.width(), point.y() / self.rect.height()
 
     def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self.cancel_drag()
         self.start = self.point(event.position().toPoint())
-        if self.start and event.button() == Qt.MouseButton.LeftButton:
+        if self.start:
             self.point_clicked.emit(*self.start)
             event.accept()
         else:
@@ -81,15 +99,29 @@ class NoteView(ScoreView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        point = self.point(event.position().toPoint())
-        if self.start and point and self.drag_note:
-            self.moved.emit(point[0] - self.start[0], point[1] - self.start[1])
-        self.start = None
+        if event.button() == Qt.MouseButton.LeftButton and self.start:
+            start = self.start
+            point = self.point(event.position().toPoint()) if self.drag_note else None
+            self.cancel_drag()
+            if point:
+                self.moved.emit(point[0] - start[0], point[1] - start[1])
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
-    def set_image(self, pixmap):
+    def cancel_drag(self):
+        self.start = None
+        self.drag_note = False
+        if self.outline is not None:
+            self.outline.setPos(0, 0)
+
+    def clear_page(self):
+        self.cancel_drag()
         self.outline = None
+        self.rect = QRectF()
         self.scene().clear()
+
+    def set_image(self, pixmap):
         self.scene().addPixmap(pixmap)
         self.rect = QRectF(0, 0, pixmap.width(), pixmap.height())
         self.scene().setSceneRect(self.rect)
@@ -111,12 +143,15 @@ class MusicWorkspace(QWidget):
         self.shell, self.kind = shell, kind
         self.storage = TemporaryDirectory(prefix='cantus-music-')
         self.session = self.storage.name
+        self.snapshots = {}
         self.model = new_set(kind)
+        self.saved_model = self.model
         self.project_path = self.project_hash = None
         self.track_index = None
         self.note_id = None
         self.page = 0
         self.dirty = self.editing = self.loading = self.placing = False
+        self.revision = 0
         self.history = []
         self.approved_model = None
         self.runner = JobRunner(shell, self)
@@ -135,9 +170,12 @@ class MusicWorkspace(QWidget):
         head.addWidget(self.saved)
         outer.addLayout(head)
         tools = QHBoxLayout()
+        self.project_controls = []
         for text, action in [('New', self.new), ('Open project…', self.open_project),
                              ('Open file…' if self.kind == 'practice' else 'Add files…', self.choose_pdfs), ('Undo', self.undo)]:
-            tools.addWidget(button(text, action))
+            control = button(text, action)
+            self.project_controls.append(control)
+            tools.addWidget(control)
         tools.addWidget(label('Title', 'muted'))
         self.title = QLineEdit()
         tools.addWidget(self.title, 1)
@@ -150,7 +188,7 @@ class MusicWorkspace(QWidget):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(label('SONGS' if self.kind == 'service' else 'DOCUMENT', 'section'))
-        self.tracks = SongList()
+        self.tracks = SongList(music=True, multiple=self.kind == 'service')
         self.tracks.currentRowChanged.connect(self.select_track)
         self.tracks.reordered.connect(self.reorder)
         self.tracks.files.connect(self.add_paths)
@@ -225,7 +263,8 @@ class MusicWorkspace(QWidget):
         nf.addWidget(self.notes)
         note_buttons = QHBoxLayout()
         note_buttons.addWidget(button('Place note', self.place_note))
-        note_buttons.addWidget(button('Delete', self.delete_note, 'quiet'))
+        delete_button = button('Delete', self.delete_note, 'quiet')
+        note_buttons.addWidget(delete_button)
         nf.addLayout(note_buttons)
         self.note_text = QPlainTextEdit()
         self.note_text.setPlaceholderText('Select a note or place one on the page.')
@@ -242,21 +281,27 @@ class MusicWorkspace(QWidget):
         for title, control in [('Text size', self.note_size), ('Width %', self.note_width), ('Height %', self.note_height)]:
             dims.addRow(title, control)
         nf.addLayout(dims)
-        nf.addWidget(button('Apply note', self.apply_and_render, 'primary'))
+        apply_button = button('Apply note', self.apply_and_render, 'primary')
+        nf.addWidget(apply_button)
+        self.note_controls = (self.note_text, self.print_note, self.note_size,
+                              self.note_width, self.note_height, delete_button, apply_button)
         nf.addStretch()
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(notes)
         self.inspector.addTab(scroll, 'Notes')
         body.addWidget(self.inspector)
         outer.addWidget(self.body, 1)
         footer = QHBoxLayout()
-        footer.addWidget(button('Save project', self.save_project))
-        footer.addWidget(button('Save as…', lambda: self.save_project(save_as=True), 'quiet'))
+        save = button('Save project', self.save_project)
+        save_as = button('Save as…', lambda: self.save_project(save_as=True), 'quiet')
+        footer.addWidget(save)
+        footer.addWidget(save_as)
         footer.addStretch()
         self.cancel_button = button('Cancel', self.cancel, 'quiet')
         self.cancel_button.hide()
         footer.addWidget(self.cancel_button)
         self.layout_button = button('Export layout…', self.export_layout)
         self.export_button = button('Export PDF…', self.export, 'primary')
+        self.project_controls.extend([save, save_as, self.layout_button, self.export_button])
         footer.addWidget(self.layout_button)
         footer.addWidget(self.export_button)
         outer.addLayout(footer)
@@ -282,23 +327,34 @@ class MusicWorkspace(QWidget):
 
     def edited(self, *_):
         if not self.loading:
+            self.revision += 1
             self.editing = True
             self.saved.setText('Unsaved changes')
 
-    def remember(self):
-        self.history.append(deepcopy(self.model))
-        self.history = self.history[-30:]
-        self.dirty = True
-        self.approved_model = None
-        self.saved.setText('Unsaved changes')
+    def refresh_saved_state(self):
+        self.dirty = self.model != self.saved_model
+        clean_label = 'Saved' if self.project_path else 'New project'
+        self.saved.setText('Unsaved changes' if self.dirty or self.editing else clean_label)
 
-    def idle(self):
-        if self.runner.job and self.runner.rendering:
-            self.runner.cancel()
-        return self.runner.job is None
+    def apply_model(self, candidate):
+        """Replace the model without mutating versions shared by Undo and the last save."""
+        if candidate != self.model:
+            self.revision += 1
+            self.history.append(self.model)
+            self.model = candidate
+            self.approved_model = None
+            if len(self.history) > 30:
+                expired = self.history.pop(0)
+                self.release_snapshots({track['asset'] for track in expired['tracks']})
+        self.refresh_saved_state()
+
+    def can_edit(self):
+        # A replacement job cancels an old render. Merely inspecting a draft must not.
+        return (not self.shell.closing and self.runner in self.shell.runners
+                and (self.runner.job is None or self.runner.rendering))
 
     def commit(self):
-        if not self.idle():
+        if not self.can_edit():
             return False
         if not self.editing:
             return True
@@ -314,17 +370,22 @@ class MusicWorkspace(QWidget):
                     note = next(n for n in track['notes'] if n['id'] == self.note_id)
                     note['text'] = self.note_text.toPlainText().strip()
                     note['size'], note['print'] = self.note_size.value(), self.print_note.isChecked()
-                    edit = track.get('page_edits', {}).get(str(note['page']), {})
-                    x,y,_,_ = map_rect(note['rect'], edit)
-                    w,h = self.note_width.value()/100, self.note_height.value()/100
-                    note['rect'] = map_rect([min(x,1-w), min(y,1-h),w,h], edit, inverse=True)
+                    # Display controls round dimensions and clamp cropped notes to 100%.
+                    if self.dimensions() != self.loaded_dimensions:
+                        edit = track.get('page_edits', {}).get(str(note['page']), {})
+                        x,y,_,_ = map_rect(note['rect'], edit)
+                        w,h = (value / 100 for value in self.dimensions())
+                        note['rect'] = map_rect([min(x,1-w), min(y,1-h),w,h], edit, inverse=True)
                     validate_note(note, track['count'])
             validate_model(candidate)
-            if candidate != self.model:
-                self.remember()
-                self.model = candidate
+            self.loaded_dimensions = self.dimensions()
             self.editing = False
-            self.refresh_tracks()
+            self.apply_model(candidate)
+            if self.track():
+                item = self.tracks.item(self.track_index)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == self.track()['id']:
+                    item.setText(self.track_label(self.track()))
+                self.refresh_notes()
             return True
         except Exception as exc:
             self.failure(str(exc))
@@ -334,15 +395,35 @@ class MusicWorkspace(QWidget):
         if self.commit():
             self.render()
 
+    @staticmethod
+    def track_label(track):
+        section = f" · {track['section']}" if track['section'] else ''
+        return f"{track['title']}\n{count_label(len(track['pages']))}{section}"
+
     def refresh_tracks(self):
         self.tracks.blockSignals(True)
         self.tracks.clear()
         for track in self.model['tracks']:
-            item = QListWidgetItem(f"{track['title']}\n{len(track['pages'])} pages" + (f" · {track['section']}" if track['section'] else ''))
+            item = QListWidgetItem(self.track_label(track))
             item.setData(Qt.ItemDataRole.UserRole, track['id'])
             self.tracks.addItem(item)
         self.tracks.setCurrentRow(self.track_index if self.track_index is not None else -1)
         self.tracks.blockSignals(False)
+
+    def dimensions(self):
+        return self.note_width.value(), self.note_height.value()
+
+    def refresh_notes(self):
+        self.notes.blockSignals(True)
+        self.notes.clear()
+        for note in (self.track() or {}).get('notes', []):
+            private = '' if note['print'] else ' · Private'
+            item = QListWidgetItem(f"p. {note['page']+1} · {note['text'][:35]}{private}")
+            item.setData(Qt.ItemDataRole.UserRole, note['id'])
+            self.notes.addItem(item)
+            if note['id'] == self.note_id:
+                self.notes.setCurrentItem(item)
+        self.notes.blockSignals(False)
 
     def load_fields(self):
         self.loading = True
@@ -357,20 +438,16 @@ class MusicWorkspace(QWidget):
                               (self.pages, page_text(track['pages']) if track else '')):
             widget.setText(value)
         self.section.setEditText(track['section'] if track else '')
-        self.notes.blockSignals(True)
-        self.notes.clear()
-        for n in track['notes'] if track else []:
-            item = QListWidgetItem(f"p. {n['page']+1} · {n['text'][:35]}" + ('' if n['print'] else ' · Private'))
-            item.setData(Qt.ItemDataRole.UserRole, n['id']); self.notes.addItem(item)
-            if n['id'] == self.note_id:
-                self.notes.setCurrentItem(item)
-        self.notes.blockSignals(False)
+        self.refresh_notes()
         note = self.note()
+        for control in self.note_controls:
+            control.setEnabled(note is not None)
         self.note_text.setPlainText(note['text'] if note else '')
         self.note_size.setValue(note['size'] if note else 14)
         self.print_note.setChecked(note['print'] if note else True)
         rect = map_rect(note['rect'], self.page_edit()) if note else [0,0,.5,.15]
         self.note_width.setValue(rect[2]*100); self.note_height.setValue(rect[3]*100)
+        self.loaded_dimensions = self.dimensions()
         self.scope.setText(('Song note' if note['scope']=='song' else 'Service note') if note else '')
         self.loading = False
         self.editing = False
@@ -382,6 +459,7 @@ class MusicWorkspace(QWidget):
         if not self.commit():
             self.refresh_tracks(); return
         self.track_index, self.page, self.note_id = index, 0, None
+        self.placing = False
         self.load_fields(); self.render()
 
     def select_note(self, row):
@@ -389,60 +467,114 @@ class MusicWorkspace(QWidget):
         if self.loading or item is None:
             return
         identity = item.data(Qt.ItemDataRole.UserRole)
-        if identity == self.note_id or not self.commit():
+        if identity == self.note_id:
             return
+        if not self.commit():
+            self.refresh_notes()
+            return
+        self.placing = False
         self.note_id = identity
         self.page = self.note()['page']
         self.load_fields(); self.render()
 
     def reorder(self):
-        order = [self.tracks.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.tracks.count())]
-        if not self.commit():
-            self.refresh_tracks(); return
-        current = self.track()['id'] if self.track() else None
-        by_id = {t['id']:t for t in self.model['tracks']}
-        if order != [t['id'] for t in self.model['tracks']]:
-            self.remember(); self.model['tracks'] = [by_id[k] for k in order]
-            self.track_index = order.index(current) if current else None
-        self.refresh_tracks()
+        self.apply_order(self.tracks.checked_order(self.model['tracks'], 'id'))
 
     def move(self, delta):
-        if not self.track() or not self.commit(): return
-        target = max(0,min(len(self.model['tracks'])-1,self.track_index+delta))
-        if target != self.track_index:
-            self.remember(); self.model['tracks'].insert(target,self.model['tracks'].pop(self.track_index))
-            self.track_index=target; self.refresh_tracks()
+        if not self.track():
+            return
+        order = [track['id'] for track in self.model['tracks']]
+        target = self.track_index + delta
+        if 0 <= target < len(order):
+            order.insert(target, order.pop(self.track_index))
+            self.apply_order(order)
+
+    def apply_order(self, order):
+        redraw = self.editing or self.runner.job is not None
+        if order is None or not self.commit():
+            self.refresh_tracks()
+            return
+        current = self.track()['id'] if self.track() else None
+        by_id = {track['id']: track for track in self.model['tracks']}
+        if order != list(by_id):
+            self.apply_model(dict(self.model, tracks=[by_id[key] for key in order]))
+            self.track_index = order.index(current) if current is not None else None
+        self.refresh_tracks()
+        if redraw:
+            self.render()
 
     def remove_track(self):
         if not self.track() or not self.commit(): return
-        self.remember(); self.model['tracks'].pop(self.track_index)
+        tracks = self.model['tracks'].copy()
+        tracks.pop(self.track_index)
+        self.apply_model(dict(self.model, tracks=tracks))
+        self.placing = False
         self.track_index = min(self.track_index,len(self.model['tracks'])-1) if self.model['tracks'] else None
         self.note_id=None; self.page=0; self.refresh_tracks(); self.load_fields(); self.render()
 
     def undo(self):
-        if not self.idle(): return
-        if self.editing:
-            self.editing=False
-        elif self.history:
-            self.model=self.history.pop(); self.dirty=True; self.approved_model=None
-        self.track_index = min(self.track_index or 0,len(self.model['tracks'])-1) if self.model['tracks'] else None
-        self.page=0; self.note_id=None; self.refresh_tracks(); self.load_fields(); self.render()
-        self.saved.setText('Unsaved changes' if self.dirty else 'Saved')
+        if not self.can_edit() or not (self.editing or self.history):
+            return
+        self.revision += 1
+        current = self.track()['id'] if self.track() else None
+        if not self.editing:
+            self.model = self.history.pop()
+            self.approved_model = None
+            self.release_snapshots()
+        tracks = self.model['tracks']
+        fallback = min(self.track_index or 0, len(tracks)-1) if tracks else None
+        self.track_index = next((i for i, track in enumerate(tracks) if track['id'] == current), fallback)
+        if not self.track() or self.track()['id'] != current:
+            self.page = 0
+            self.note_id = None
+        elif not self.note():
+            self.note_id = None
+        self.placing = False
+        self.refresh_tracks()
+        self.load_fields()
+        self.refresh_saved_state()
+        self.render()
 
     def place_note(self):
         if self.track() and self.commit():
             self.placing=True; self.inspector.setCurrentIndex(1)
+            if self.view.rect.isEmpty() and not self.runner.job:
+                self.render()
             self.status.setText('Click on the page to place a note. Esc cancels placement.')
 
+    def apply_note(self, note):
+        candidate = deepcopy(self.model)
+        notes = candidate['tracks'][self.track_index]['notes']
+        for index, previous in enumerate(notes):
+            if previous['id'] == note['id']:
+                notes[index] = note
+                break
+        else:
+            notes.append(note)
+        try:
+            validate_model(candidate)
+        except CleanerError as exc:
+            self.draw_selection()
+            self.failure(str(exc))
+            return False
+        self.apply_model(candidate)
+        self.note_id = note['id']
+        self.load_fields()
+        self.render()
+        return True
+
     def page_click(self, x, y):
-        if not self.track() or not self.commit(): return
+        if self.view.rect.isEmpty() or not self.track() or not self.commit(): return
         self.view.drag_note=False
         if self.placing:
-            self.remember(); self.note_id=uuid.uuid4().hex
-            self.track()['notes'].append(dict(id=self.note_id,page=self.page,text='New note',
+            self.placing = False
+            note = dict(id=uuid.uuid4().hex,page=self.page,text='New note',
                 rect=map_rect([min(x,.5),min(y,.85),.5,.15],self.page_edit(),inverse=True),
-                size=14,rotation=self.page_edit().get('rotation',0),scope='song' if self.kind=='practice' else 'service',print=True))
-            self.placing=False; self.load_fields(); self.render(); self.note_text.setFocus(); self.note_text.selectAll(); return
+                size=14,rotation=self.page_edit().get('rotation',0),scope='song' if self.kind=='practice' else 'service',print=True)
+            if self.apply_note(note):
+                self.note_text.setFocus()
+                self.note_text.selectAll()
+            return
         for note in reversed(self.track()['notes']):
             a,b,w,h=map_rect(note['rect'],self.page_edit())
             if note['page']==self.page and a<=x<=a+w and b<=y<=b+h:
@@ -452,143 +584,320 @@ class MusicWorkspace(QWidget):
 
     def move_note(self, dx, dy):
         if not self.note() or (abs(dx)+abs(dy)<.001): return
-        if not self.idle(): return
-        x,y,w,h=map_rect(self.note()['rect'],self.page_edit())
-        self.remember()
-        self.note()['rect']=map_rect([max(0,min(1-w,x+dx)),max(0,min(1-h,y+dy)),w,h],self.page_edit(),inverse=True)
-        self.load_fields(); self.render()
+        if not self.can_edit(): return
+        rect = self.note()['rect']
+        x, y, w, h = map_rect(rect, self.page_edit())
+        # A note wider than the crop can still move within the original page.
+        left = max(0, min(1-w, x+dx)) if w <= 1 else x+dx
+        top = max(0, min(1-h, y+dy)) if h <= 1 else y+dy
+        x, y, _, _ = map_rect([left, top, w, h], self.page_edit(), inverse=True)
+        w, h = rect[2:]
+        moved = [max(0, min(1-w, x)), max(0, min(1-h, y)), w, h]
+        if moved == rect:
+            self.draw_selection()
+            return
+        self.apply_note(dict(self.note(), rect=moved))
 
     def draw_selection(self):
         self.view.select_rect(map_rect(self.note()['rect'],self.page_edit()) if self.note() and self.note()['page']==self.page else None)
 
     def delete_note(self):
         if self.note() and self.commit():
-            self.remember(); self.track()['notes']=[n for n in self.track()['notes'] if n['id']!=self.note_id]
+            tracks = self.model['tracks'].copy()
+            notes = [n for n in self.track()['notes'] if n['id'] != self.note_id]
+            tracks[self.track_index] = dict(self.track(), notes=notes)
+            self.apply_model(dict(self.model, tracks=tracks))
             self.note_id=None; self.load_fields(); self.render()
 
     def go(self, delta):
         if self.track() and self.commit():
-            self.page=max(0,min(self.track()['count']-1,self.page+delta)); self.note_id=None
+            self.page = max(0, min(self.track()['count']-1, self.page+delta))
+            self.placing = False
+            self.note_id = None
             self.load_fields(); self.render()
 
-    def render(self):
-        if not self.idle(): return
+    def render(self, *, keep_status=False):
+        if not self.can_edit(): return
+        self.view.clear_page()
         if not self.track():
-            self.view.outline=None; self.view.scene().clear(); self.view.rect=QRectF()
+            if self.runner.job:
+                self.runner.cancel()
             self.stage.setCurrentIndex(0)
             self.page_label.setText('No document'); return
-        model=deepcopy(self.model); page=self.page; index=self.track_index
+        self.stage.setCurrentIndex(1)
+        model, page, index = deepcopy(self.model), self.page, self.track_index
+        if not self.placing and not keep_status:
+            self.status.setText('Loading page…')
+
         def receive(result):
-            if self.model!=model or self.page!=page or self.track_index!=index: return
-            self.stage.setCurrentIndex(1);self.view.set_image(image_from_result(result)); self.draw_selection()
-            self.status.setText('Ready · Originals unchanged')
-        self.page_label.setText(f"{self.page+1} / {self.track()['count']}" + (' · Omitted' if self.page not in self.track()['pages'] else ''))
-        self.launch('library_render',receive,model=model,track=index,page=page,width=1200,height=1600)
+            if self.model != model or self.page != page or self.track_index != index:
+                self.render(keep_status=keep_status)
+                return
+            self.view.set_image(image_from_result(result))
+            self.draw_selection()
+            if not self.placing and not keep_status:
+                self.status.setText('Ready · Originals unchanged')
+
+        track = self.track()
+        omitted = ' · Omitted' if page not in track['pages'] else ''
+        self.page_label.setText(f"{page + 1} / {track['count']}{omitted}")
+        self.launch('library_render', receive, model=model, track=index, page=page, width=1200, height=1600)
+
+    def release_snapshots(self, candidates=None):
+        retained = {track['asset'] for model in [self.model, *self.history] for track in model['tracks']}
+        for identity in (set(self.snapshots) if candidates is None else candidates) - retained:
+            owned = self.snapshots.get(identity)
+            if owned is None:
+                continue
+            path = asset_path(self.session, identity)
+            try:
+                if os.path.samestat(owned, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue  # Retry at the next cleanup or when the workspace exits.
+            del self.snapshots[identity]
+
+    def adopt_snapshots(self, incoming, tracks):
+        try:
+            for identity in {track['asset'] for track in tracks}:
+                source = asset_path(incoming, identity)
+                target = asset_path(self.session, identity)
+                info = source.stat()
+                owned = self.snapshots.get(identity)
+                if owned is not None and target.exists():
+                    current = target.lstat()
+                    if not os.path.samestat(owned, current):
+                        raise CleanerError('A workspace snapshot was replaced. Reopen the project.')
+                    if current.st_size == info.st_size and current.st_mtime_ns == owned.st_mtime_ns:
+                        continue
+                    source.replace(target)
+                else:
+                    os.link(source, target)
+                self.snapshots[identity] = info
+        except Exception:
+            self.release_snapshots()
+            raise
+
+    def import_files(self, operation, callback, **options):
+        # Only a validated result may leave this per-request directory.
+        incoming = TemporaryDirectory(dir=self.session, prefix='import-')
+        request = dict(operation=operation, session=incoming.name, **options)
+        if not self.runner.start(request, lambda result: callback(result, incoming.name), cleanup=incoming.cleanup):
+            incoming.cleanup()
 
     def launch(self, operation, callback, **options):
         return self.runner.start(dict(operation=operation,session=self.session,**options),callback)
 
     def choose_pdfs(self):
+        if not self.can_edit():
+            self.status.setText('Finish or cancel the current task first.')
+            return
+        revision = self.revision
         paths,_=QFileDialog.getOpenFileNames(self,'Add PDFs or images','','PDFs and images (*.pdf *.png *.jpg *.jpeg)')
+        if not paths or not self.can_edit():
+            return
+        if self.revision != revision:
+            self.status.setText('Project changed. Choose the files again.')
+            return
         self.add_paths(paths)
 
-    def add_paths(self, paths, confirmed=False):
-        if not paths or not self.idle(): return
-        if len(paths)==1 and Path(paths[0]).suffix.lower()=='.pcset':
+    def add_paths(self, paths, confirmed=False, *, expected_hash=None, on_imported=None):
+        if not paths or not self.can_edit(): return
+        if expected_hash is None and len(paths)==1 and Path(paths[0]).suffix.lower()=='.pcset':
             self.open_project(paths[0]); return
         if self.kind=='practice' and len(paths)!=1:
             self.failure('PDF notes opens one file. Use Service collection for multiple files.'); return
-        if self.kind=='practice' and self.model['tracks'] and not confirmed:
-            self.guard(lambda:self.add_paths(paths,True)); return
-        if not self.commit(): return
-        def receive(result):
-            if result['tracks']:
-                candidate=deepcopy(self.model)
-                candidate['tracks']=result['tracks'] if self.kind=='practice' else candidate['tracks']+result['tracks']
-                validate_model(candidate); self.remember(); self.model=candidate
-                if self.kind=='practice':
-                    self.project_path=self.project_hash=None; self.model['title']=candidate['tracks'][0]['title']
-                self.track_index=len(candidate['tracks'])-len(result['tracks']); self.page=0; self.note_id=None
-                self.refresh_tracks(); self.load_fields(); self.render()
-            if result['errors']: self.failure('\n'.join(result['errors']))
-        self.launch('library_import',receive,paths=list(map(str,paths)),current_model=self.model,replace=self.kind=='practice')
+        practice = self.kind == 'practice'
+        if practice and not confirmed and (self.model['tracks'] or self.editing or self.dirty):
+            self.guard(lambda: self.add_paths(paths, True, expected_hash=expected_hash, on_imported=on_imported))
+            return
+        if not practice and not self.commit():
+            return
+        base = new_set(self.kind) if practice else self.model
+        revision = self.revision
 
-    def guard(self, action):
-        if not self.idle():
+        def receive(result, incoming):
+            if result['tracks']:
+                if self.revision != revision:
+                    self.status.setText('Project changed during import. Add the files again.')
+                    return
+                candidate = deepcopy(base)
+                candidate['tracks'].extend(result['tracks'])
+                if practice:
+                    candidate['title'] = candidate['tracks'][0]['title']
+                validate_model(candidate)
+                self.adopt_snapshots(incoming, result['tracks'])
+                if practice:
+                    self.replace_project(candidate, dirty=True)
+                else:
+                    self.track_index = len(base['tracks'])
+                    self.apply_model(candidate)
+                    self.page = 0
+                    self.note_id = None
+                    self.placing = False
+                    self.refresh_tracks()
+                    self.load_fields()
+                    self.render()
+                if on_imported:
+                    on_imported()
+            if result['errors']: self.failure('\n'.join(result['errors']))
+        self.import_files('library_import', receive, paths=list(map(str,paths)), current_model=base,
+                          expected_hash=expected_hash, existing_session=self.session)
+
+    def guard(self, action, *, after_save=None):
+        if not self.can_edit():
             self.failure('Finish or cancel the current task first.'); return
         if self.dirty or self.editing:
+            revision = self.revision
             answer=QMessageBox.question(self,'Save changes?','Save the editable project before continuing?',
                 QMessageBox.StandardButton.Save|QMessageBox.StandardButton.Discard|QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Save)
-            if answer==QMessageBox.StandardButton.Cancel: return
+            if answer not in (QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard):
+                return
+            if not self.can_edit(): return
+            if self.revision != revision:
+                self.status.setText('Project changed. Review your edits before continuing.')
+                return
             if answer==QMessageBox.StandardButton.Save:
-                self.save_project(after=action); return
+                self.save_project(after=after_save or action); return
         action()
 
+    def replace_project(self, model, path=None, fingerprint=None, *, dirty=False):
+        """Install a validated model without inheriting the previous project's edits."""
+        self.revision += 1
+        self.model = model
+        self.saved_model = None if dirty else model
+        self.project_path, self.project_hash = path, fingerprint
+        self.track_index = 0 if model['tracks'] else None
+        self.page = 0
+        self.note_id = self.approved_model = None
+        self.placing = False
+        self.history.clear()
+        self.release_snapshots()
+        self.refresh_tracks()
+        self.load_fields()
+        self.refresh_saved_state()
+        self.render()
+
     def new(self):
-        def reset():
-            self.model=new_set(self.kind); self.project_path=self.project_hash=None
-            self.track_index=self.note_id=None; self.page=0; self.dirty=self.editing=False
-            self.history.clear(); self.refresh_tracks(); self.load_fields(); self.render(); self.saved.setText('New project')
-        self.guard(reset)
+        self.guard(lambda: self.replace_project(new_set(self.kind)))
 
     def open_project(self, path=None):
+        if not self.can_edit():
+            return
+        # The archive determines which tab will receive the project.
+        revisions = {kind: workspace.revision for kind, workspace in self.shell.music.items()}
         if not isinstance(path,(str,Path)):
             path,_=QFileDialog.getOpenFileName(self,'Open project','','Music projects (*.pcset)')
-        if not path: return
-        def perform():
-            def receive(result):
-                if result['model']['kind']!=self.kind:
-                    self.shell.music_for(result['model']['kind']).open_project(path); return
-                self.model=result['model']; self.project_path=str(path); self.project_hash=result['project_hash']
-                self.track_index=0 if self.model['tracks'] else None; self.page=0; self.note_id=None
-                self.dirty=self.editing=False; self.history.clear(); self.approved_model=None
-                self.refresh_tracks(); self.load_fields(); self.render(); self.saved.setText('Saved')
-            self.launch('library_open',receive,path=str(path))
-        self.guard(perform)
+        if not path or not self.can_edit():
+            return
+
+        def receive(result, incoming):
+            model = result['model']
+            kind = model['kind']
+            if self.shell.music[kind].revision != revisions[kind]:
+                self.status.setText('Destination project changed. Open the project again.')
+                return
+            target = self.shell.music_for(kind)
+
+            def install():
+                target.adopt_snapshots(incoming, model['tracks'])
+                target.replace_project(model, str(path), result['project_hash'])
+
+            # Saving may change the very archive being opened. Read it again only then.
+            target.guard(install, after_save=lambda: target.open_project(path))
+
+        self.import_files('library_open', receive, path=str(path))
 
     def save_project(self, destination=None, save_as=False, after=None):
         if not self.commit(): return False
+        revision = self.revision
         if not isinstance(destination,(str,Path)): destination=None
         path=destination or (None if save_as else self.project_path)
         if not path: path=choose_save(self,'Save editable project',self.model['title']+'.pcset','pcset')
-        if not path: return False
-        expected=self.project_hash if self.project_path and Path(path).resolve()==Path(self.project_path).resolve() else None
+        if not path or not self.can_edit(): return False
+        if self.revision != revision:
+            self.status.setText('Project changed. Review your edits and save again.')
+            return False
+        # Let the worker check the original path without following a replacement link.
+        replace_current = not save_as and self.project_path and Path(path) == Path(self.project_path)
+        expected = self.project_hash if replace_current else None
+        model = self.model
+
+        def record_save(saved_path, fingerprint):
+            self.project_path, self.project_hash = saved_path, fingerprint
+            self.saved_model = model
+            self.refresh_saved_state()
+
+        def recover(job):
+            if job.saved_project:
+                record_save(*job.saved_project)
+
         def receive(result):
-            self.project_path=result['outputs'][0]; self.project_hash=result['project_hash']
-            self.dirty=self.editing=False; self.saved.setText('Saved'); self.status.setText('Project saved')
+            record_save(result['outputs'][0], result['project_hash'])
+            if self.revision != revision:
+                self.status.setText('Earlier version saved. Review your newer edits.')
+                return
+            self.status.setText('Project saved · ' + self.project_path)
             if after: after()
-        return self.launch('library_save',receive,model=self.model,destination=str(path),expected=expected)
+
+        request = dict(operation='library_save', session=self.session, model=model,
+                       destination=str(path), expected=expected)
+        return self.runner.start(request, receive, on_cancel=recover)
 
     def export(self, destination=None):
         if not self.commit() or not self.model['tracks']: return
         if export_options(self.model)['image_quality']!='Original' and self.approved_model!=self.model:
             self.status.setText('Review the reduced-image output before exporting.'); self.export_layout(); return
+        revision = self.revision
         path=destination if isinstance(destination,(str,Path)) else choose_save(self,'Export PDF',self.model['title']+'.pdf','pdf')
-        if path:
-            self.launch('library_export',lambda result:self.status.setText('Exported '+result['outputs'][0]),model=self.model,destination=str(path))
+        if not path or not self.can_edit(): return
+        if self.revision != revision:
+            self.status.setText('Project changed. Review your edits and export again.')
+            return
+        self.launch('library_export',lambda result:self.status.setText('Exported '+result['outputs'][0]),model=self.model,destination=str(path))
 
     def organize(self):
         if self.track() and self.commit():
             from .qt_music_dialogs import PageOrganizer
-            PageOrganizer(self).exec()
-            self.load_fields(); self.render()
+            self.run_editor(PageOrganizer(self), reload_fields=True)
 
     def export_layout(self):
         if self.commit() and self.model['tracks']:
             from .qt_music_dialogs import ExportLayout
-            ExportLayout(self).exec()
-            self.render()
+            self.run_editor(ExportLayout(self))
+
+    def run_editor(self, dialog, *, reload_fields=False):
+        result = dialog.exec()
+        dialog.deleteLater()
+        if self.shell.closing:
+            return
+        if reload_fields and result == QDialog.DialogCode.Accepted and not self.editing:
+            self.load_fields()
+        self.render()
 
     def expand(self):
         visible=self.left.isVisible()
         self.left.setVisible(not visible); self.inspector.setVisible(not visible)
-        QTimer.singleShot(0,self.view.fit)
+        self.view.fit()
 
     def busy_changed(self):
-        busy=self.runner.job is not None and not self.runner.rendering
-        if hasattr(self,'body'):
-            self.body.setEnabled(not busy); self.title.setEnabled(not busy); self.cancel_button.setVisible(busy)
+        editable = self.can_edit()
+        for control in self.project_controls:
+            control.setEnabled(editable)
+        self.body.setEnabled(editable)
+        self.title.setEnabled(editable)
+        self.cancel_button.setVisible(not editable)
+        # Resume an interrupted preview only if the completed task left the page empty.
+        if not self.runner.job and not self.runner.rendering and self.view.rect.isEmpty() and self.track():
+            QTimer.singleShot(0, self.resume_page)
+
+    def resume_page(self):
+        if (not self.shell.closing and self.shell.tabs.currentWidget() is self
+                and not self.runner.job and self.track() and self.view.rect.isEmpty()):
+            self.render(keep_status=True)
 
     def cancel(self):
         saved=self.runner.cancel()
@@ -598,4 +907,6 @@ class MusicWorkspace(QWidget):
         self.status.setText(text); warn(self,text)
 
     def shutdown(self):
-        self.runner.cancel(); self.storage.cleanup()
+        self.tracks.drops.cancel()
+        self.runner.shutdown()
+        self.storage.cleanup()

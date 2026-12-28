@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from .core import Result
+from .core import Result, json_bytes
 
 
 class CleaningJob:
@@ -24,11 +24,16 @@ class CleaningJob:
         self.receiver = None
         self.buffer = b''
         try:
-            request = json.dumps(request_options if request_options is not None else dict(
-                target=target, password=password, remove_overlays=remove_overlays)).encode('utf-8')
-            if len(request) > (4 * 1048576 if request_options is not None else 4096):
-                raise ValueError('Overlay text or password is too long.')
-            (self.folder / 'input.pdf').write_bytes(data)
+            if request_options is None:
+                request = json_bytes(dict(target=target if remove_overlays else '', password=password,
+                                          remove_overlays=remove_overlays))
+                if len(request) > 4096:
+                    raise ValueError('Overlay text or password is too long.')
+                (self.folder / 'input.pdf').write_bytes(data)
+            else:
+                request = json_bytes(request_options)
+                if len(request) > 4 * 1024 * 1024:
+                    raise ValueError('PDF task request exceeds the 4 MB limit.')
             self.receiver = (self.folder / 'events.jsonl').open('w+b', buffering=0)
             if getattr(sys, 'frozen', False):
                 executable = (str(Path(sys.executable).with_name('CantusPDFWorker.exe'))
@@ -94,6 +99,9 @@ class CleaningJob:
         return Result((self.folder / 'output.pdf').read_bytes(),
                       json.loads((self.folder / 'report.json').read_text(encoding='utf-8')))
 
+    def finalize_outputs(self):
+        """Recover published files after the worker stops, before private storage is removed."""
+
     def close(self, completed=False):
         if self.closed:
             return
@@ -115,4 +123,7 @@ class CleaningJob:
                 self.process.stdin.close()
         if self.receiver is not None:
             self.receiver.close()
-        self.storage.cleanup()
+        try:
+            self.finalize_outputs()
+        finally:
+            self.storage.cleanup()

@@ -1,18 +1,15 @@
 """Complete native Qt application shell with persistent music workspaces."""
-import json
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QIcon, QColor, QPalette
-from PySide6.QtWidgets import (QApplication, QMainWindow, QTabWidget, QDialog, QVBoxLayout,
-    QHBoxLayout, QPlainTextEdit, QFileDialog, QMessageBox, QComboBox, QSpinBox, QLabel)
-from .qt_prepare import PrepareWindow, PreviewPane, STYLE, label, button
+from PySide6.QtWidgets import QApplication, QMainWindow, QTabWidget, QMessageBox
+from .qt_prepare import PrepareWindow, STYLE, show_text_details
 from .qt_music import MusicWorkspace
 from .qt_tools import PageTools, BatchWindow
-from .qt_common import warn, choose_save
 from .core import open_pdf, read_pdf, PasswordNeeded, printing_allowed
-from .ui_helpers import format_pdf_date
+from .ui_helpers import count_label, format_pdf_date
 
 APP_STYLE=STYLE+'''
 QTabWidget::pane { border: none; }
@@ -49,102 +46,13 @@ def configure_appearance(app):
     app.setStyleSheet(APP_STYLE)
 
 
-class FullPrepare(PrepareWindow):
-    def __init__(self,shell):
-        self.shell=shell
-        super().__init__()
-        self.setAcceptDrops(True)
-        for action in self.actions():self.removeAction(action)
-        for index,pane in enumerate(self.panes):
-            pane.expand_button=button('Expand',lambda _,i=index:self.expand(i),'quiet')
-            pane.expand_button.hide()
-            pane.layout().itemAt(0).layout().addWidget(pane.expand_button)
-            pane.view.double_clicked.connect(lambda i=index:self.expand(i))
-
-    def process(self):
-        if self.shell.acquire(self,'clean'):super().process()
-        else:self.status.setText('Another PDF task is running. Finish or cancel it first.')
-
-    def choose_file(self):
-        paths,_=QFileDialog.getOpenFileNames(self,'Open PDFs','','PDF documents (*.pdf)')
-        if len(paths)>1:self.shell.open_batch(paths)
-        elif paths:self.load_path(Path(paths[0]))
-
-    def dragEnterEvent(self,event):
-        urls=event.mimeData().urls()
-        if urls and all(u.isLocalFile() and Path(u.toLocalFile()).suffix.lower()=='.pdf' for u in urls):event.acceptProposedAction()
-
-    def dropEvent(self,event):
-        paths=[u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-        if paths and all(Path(p).is_file() and Path(p).suffix.lower()=='.pdf' for p in paths):
-            event.acceptProposedAction()
-            QTimer.singleShot(0,lambda:self.shell.open_batch(paths) if len(paths)>1 else self.load_path(Path(paths[0])))
-
-    def save_to(self,path):
-        super().save_to(path)
-        self.saved_copy=(self.result,Path(path))
-
-    def handoff(self,kind='practice'):
-        if not self.path:return
-        source=self.path
-        if self.result is not None:
-            saved=getattr(self,'saved_copy',None)
-            if not saved or saved[0] is not self.result or not saved[1].is_file():
-                self.save()
-                saved=getattr(self,'saved_copy',None)
-            if not saved or saved[0] is not self.result or not saved[1].is_file():return
-            source=saved[1]
-        self.shell.music_for(kind).add_paths([str(source)])
-
-    def expand(self,source=0):
-        if (self.original,self.output)[source] is not None:
-            dialog=ExpandedViewer(self,source);dialog.showMaximized();dialog.exec()
-
-    def save_report(self):
-        if self.result:
-            path=choose_save(self,'Save verification report',self.path.stem+'-report.json','json')
-            if path:
-                from .core import save_new
-                try:save_new(path,json.dumps(self.result.report,indent=2).encode())
-                except Exception as exc:warn(self,exc)
-
-    def about(self):self.shell.about()
-
-
-class ExpandedViewer(QDialog):
-    def __init__(self,owner,source):
-        super().__init__(owner);self.owner=owner;self.page=owner.page
-        self.setWindowTitle('Inspect page — Cantus PDF');self.resize(1000,800)
-        root=QVBoxLayout(self);row=QHBoxLayout();self.source=QComboBox();self.source.addItems(['Original PDF','Printable copy'])
-        if owner.output is None:self.source.model().item(1).setEnabled(False)
-        self.source.setCurrentIndex(source);self.source.currentIndexChanged.connect(self.render)
-        row.addWidget(self.source);row.addWidget(button('←',lambda:self.go(-1),'quiet'))
-        self.number=QSpinBox();self.number.setRange(1,len(owner.original));self.number.setValue(self.page+1)
-        self.number.valueChanged.connect(lambda value:self.go_to(value-1));row.addWidget(self.number)
-        row.addWidget(label(f'of {len(owner.original)}','muted'));row.addWidget(button('→',lambda:self.go(1),'quiet'))
-        row.addStretch();row.addWidget(button('Fit width',self.fit_width,'quiet'));row.addWidget(button('Close',self.accept));root.addLayout(row)
-        self.pane=PreviewPane('Page inspection');root.addWidget(self.pane,1);self.render()
-        for key,callback in [('Left',lambda:self.go(-1)),('Right',lambda:self.go(1))]:
-            action=QAction(self);action.setShortcut(QKeySequence(key));action.triggered.connect(callback);self.addAction(action)
-
-    def render(self,*_):
-        self.pane.display((self.owner.original,self.owner.output)[self.source.currentIndex()],self.page)
-
-    def go(self,delta):self.number.setValue(max(1,min(len(self.owner.original),self.page+delta+1)))
-    def go_to(self,page):self.page=page;self.render()
-    def fit_width(self):
-        view=self.pane.view;rect=view.scene().itemsBoundingRect()
-        if not rect.isEmpty():
-            view.fit_mode=False;view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            view.resetTransform();scale=(view.viewport().width()-24)/rect.width();view.scale(scale,scale)
-
-
 class CantusWindow(QMainWindow):
     def __init__(self):
         super().__init__();self.runners=[];self.dialogs=[];self.closing=False
+        self.reviewed = {}
         self.setWindowTitle('Cantus PDF');self.resize(1360,900);self.setMinimumSize(1100,780)
         self.tabs=QTabWidget();self.setCentralWidget(self.tabs)
-        self.prepare=FullPrepare(self);self.tabs.addTab(self.prepare,'Prepare PDF')
+        self.prepare=PrepareWindow(self);self.tabs.addTab(self.prepare,'Prepare PDF')
         self.music={kind:MusicWorkspace(self,kind) for kind in ('practice','service')}
         self.tabs.addTab(self.music['practice'],'PDF notes');self.tabs.addTab(self.music['service'],'Service collection')
         self.tabs.currentChanged.connect(self.tab_changed)
@@ -174,16 +82,15 @@ class CantusWindow(QMainWindow):
         help_menu=self.menuBar().addMenu('Help');action(help_menu,'About Cantus PDF',self.about)
         escape=QAction(self);escape.setShortcut(QKeySequence('Escape'));escape.triggered.connect(self.escape);self.addAction(escape)
 
-    def acquire(self,caller,operation):
-        rendering=operation in ('library_render','library_thumbnails','library_preview_page','thumbnail')
-        if hasattr(self,'prepare') and self.prepare is not caller and self.prepare.job:
+    def acquire(self):
+        if self.closing or self.active_task() is not None:
             return False
-        for dialog in self.dialogs:
-            if dialog is not caller and isinstance(dialog,BatchWindow) and dialog.running:return False
         for runner in self.runners:
-            if runner is caller or runner.job is None:continue
-            if runner.rendering:runner.cancel()
-            else:return False
+            if runner.job and runner.rendering:
+                runner.cancel()
+                # Cancellation signals may have started a new job or closed the window.
+                return (not self.closing and self.active_task() is None
+                        and not any(r.job for r in self.runners))
         return True
 
     def tab_changed(self,index):
@@ -206,18 +113,31 @@ class CantusWindow(QMainWindow):
     def escape(self):
         current=self.tabs.currentWidget()
         if isinstance(current,MusicWorkspace):
+            current.view.cancel_drag()
             current.placing=False;current.left.show();current.inspector.show()
         else:self.prepare.cancel()
 
+    def track_dialog(self, dialog):
+        """Close active dialogs before their workspace removes its temporary files."""
+        self.dialogs.append(dialog)
+
+        def forget():
+            if dialog in self.dialogs:
+                self.dialogs.remove(dialog)
+
+        dialog.finished.connect(forget)
+
+    def show_tool(self, dialog):
+        self.track_dialog(dialog)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.show()
+        return dialog
+
     def open_tool(self,mode):
-        dialog=PageTools(self,mode);self.dialogs.append(dialog)
-        dialog.finished.connect(lambda _:self.dialogs.remove(dialog) if dialog in self.dialogs else None)
-        dialog.show();return dialog
+        return self.show_tool(PageTools(self, mode))
 
     def open_batch(self,paths=()):
-        dialog=BatchWindow(self,paths);self.dialogs.append(dialog)
-        dialog.finished.connect(lambda _:self.dialogs.remove(dialog) if dialog in self.dialogs else None)
-        dialog.show();return dialog
+        return self.show_tool(BatchWindow(self, paths))
 
     def show_metadata(self,path):
         if not path:return
@@ -227,7 +147,7 @@ class CantusWindow(QMainWindow):
             if self.prepare.path==path and self.prepare.original is not None:doc=self.prepare.original
             else:doc=open_pdf(data);close=True
             metadata=doc.metadata or {};rect=doc[0].rect
-            lines=[str(path.resolve()),f'{len(doc)} pages · {len(data):,} bytes',f'First page: {rect.width:g} × {rect.height:g} pt','',
+            lines=[str(path.resolve()),f'{count_label(len(doc))} · {len(data):,} bytes',f'First page: {rect.width:g} × {rect.height:g} pt','',
                    'SECURITY & EXPORT','Encryption: '+str(metadata.get('encryption') or 'None'),
                    'High-quality printing: '+('Allowed' if printing_allowed(doc) else 'Restricted'),
                    'Export: printing enabled; security retained.' if printing_allowed(doc) else 'Export: printing enabled; encryption, opening password and other restrictions removed.','', 'DOCUMENT METADATA']
@@ -238,37 +158,59 @@ class CantusWindow(QMainWindow):
         except Exception as exc:lines=[str(exc)]
         finally:
             if close and doc is not None:doc.close()
-        dialog=QDialog(self);dialog.setWindowTitle('PDF / security details');dialog.resize(650,540)
-        layout=QVBoxLayout(dialog);text=QPlainTextEdit();text.setReadOnly(True);text.setPlainText('\n'.join(lines));layout.addWidget(text)
-        layout.addWidget(button('Close',dialog.accept));dialog.exec()
+        show_text_details(self, 'PDF / security details', '\n'.join(lines), 540)
 
     def about(self):
-        QMessageBox.information(self,'Cantus PDF','Prepare music for the liturgy.\n\nPrepare, annotate and assemble PDFs locally on your Mac. Originals stay unchanged.\n\nClean/Batch copies enable high-quality printing. Restricted copies lose encryption, opening passwords and other permission restrictions. Already-printable PDFs retain security. Valid opening passwords are required.\n\nOnly supported separate text overlays are removed. Scans and unsupported content remain unchanged; review the output. Signed PDFs cannot be edited.\n\nKeep the editable .pcset project to retain private notes, reversible crops and collection structure.')
+        QMessageBox.information(self,'Cantus PDF','Prepare music for the liturgy.\n\nPrepare, annotate and assemble PDFs locally on your computer. Originals stay unchanged.\n\nClean/Batch copies enable high-quality printing. Restricted copies lose encryption, opening passwords and other permission restrictions. Already-printable PDFs retain security. Valid opening passwords are required.\n\nOnly supported separate text overlays are removed. Scans and unsupported content remain unchanged. Review the output. Signed PDFs cannot be edited.\n\nKeep the editable .pcset project to retain private notes, reversible crops and collection structure.')
 
-    def review_close(self, pending):
-        if pending:
-            pending[0].guard(lambda:self.review_close(pending[1:]))
-        else:
-            self.closing=True
-            QTimer.singleShot(0,self.close)
+    def review_close(self, workspace):
+        # Saving is asynchronous. Only carry consent for the edits just reviewed.
+        reviewed = {**self.reviewed, workspace: workspace.revision}
+
+        def resume():
+            self.reviewed = reviewed
+            try:
+                self.close()
+            finally:
+                self.reviewed = {}
+
+        workspace.guard(lambda: QTimer.singleShot(0, resume))
+
+    def active_task(self):
+        """Only one non-rendering task can hold the processing slot at a time."""
+        if self.prepare.job:
+            return self.prepare.job
+        for runner in self.runners:
+            if runner.job and not runner.rendering:
+                return runner.job
+        for dialog in self.dialogs:
+            if isinstance(dialog, BatchWindow) and dialog.running:
+                # A batch keeps its identity across files and password prompts.
+                return dialog.snapshot
+        return None
 
     def closeEvent(self,event):
         if not self.closing:
-            busy=self.prepare.job or any(r.job and not r.rendering for r in self.runners) or any(isinstance(d,BatchWindow) and d.running for d in self.dialogs)
-            if busy:
+            task = self.active_task()
+            if task is not None:
                 answer=QMessageBox.question(self,'Cancel active work?','Cancel active tasks and close? Files already saved will be kept.')
-                if answer!=QMessageBox.StandardButton.Yes:event.ignore();return
+                current = self.active_task()
+                if answer != QMessageBox.StandardButton.Yes or (current is not None and current is not task):
+                    event.ignore()
+                    return
                 self.prepare.cancel(quiet=True)
                 for runner in self.runners:runner.cancel()
                 for d in self.dialogs:
                     if isinstance(d,BatchWindow):d.cancel()
-            pending=[w for w in self.music.values() if w.dirty or w.editing]
-            if pending:
-                event.ignore();self.review_close(pending);return
+            for workspace in self.music.values():
+                if (workspace.dirty or workspace.editing) and self.reviewed.get(workspace) != workspace.revision:
+                    event.ignore()
+                    self.review_close(workspace)
+                    return
         self.closing=True
         for dialog in self.dialogs[:]:dialog.close()
         for workspace in self.music.values():workspace.shutdown()
-        self.prepare.cancel(quiet=True);self.prepare.close_documents();self.prepare.password=''
+        self.prepare.shutdown()
         event.accept()
 
 

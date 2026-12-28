@@ -1,5 +1,4 @@
 """Offline native Qt/packaged-worker acceptance checks using synthetic PDFs."""
-from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
@@ -9,18 +8,15 @@ import pymupdf
 from PySide6.QtWidgets import QApplication
 from shiboken6 import delete
 from .qt_app import CantusWindow, configure_appearance
-from .qt_music_dialogs import PageOrganizer, ExportLayout, ExportPreview
+from .qt_music_dialogs import PageOrganizer, ExportLayout
 
 
 def run(report_path):
     app=QApplication([]);configure_appearance(app)
     shell=CantusWindow();shell.show();errors=[];checks=[]
-    import preview_cleaner.qt_common as common
-    import preview_cleaner.qt_music as music
-    import preview_cleaner.qt_music_dialogs as dialogs
-    import preview_cleaner.qt_tools as tools
-    import preview_cleaner.qt_app as main
-    for module in (common,music,dialogs,tools,main):module.warn=lambda parent,text:errors.append(str(text))
+    from . import qt_music, qt_music_dialogs, qt_tools, qt_prepare
+    for module in (qt_music, qt_music_dialogs, qt_tools, qt_prepare):
+        module.warn = lambda parent, text: errors.append(str(text))
     shell.prepare.error=lambda title,text:errors.append(f'{title}: {text}')
     report={'passed':False,'checks':checks}
 
@@ -76,7 +72,9 @@ def run(report_path):
             checks.append('PDF notes: editable Vietnamese notes and project save')
             notes.print_note.setChecked(False);notes.commit();notes.export(root/'private.pdf');settle()
             with pymupdf.open(root/'private.pdf') as doc:assert not list(doc[0].annots() or [])
-            notes.dirty=False;notes.open_project(root/'notes.pcset');settle()
+            notes.undo();settle()
+            assert not notes.dirty and notes.note()['print']
+            notes.open_project(root/'notes.pcset');settle()
             assert notes.track()['notes'][0]['text']=='Kinh Lạy Cha'
             checks.append('PDF notes: private-note exclusion and project reopen')
             service=shell.music_for('service');second=root/'second.pdf';second.write_bytes(original)
@@ -91,11 +89,14 @@ def run(report_path):
             checks.append('Service collection: song ordering, crop/rotation and undo')
             layout=ExportLayout(service);layout.fields['cover'].setChecked(True)
             layout.fields['contents'].setChecked(True);layout.fields['odd_starts'].setChecked(True)
-            layout.fields['image_quality'].setCurrentText('150 dpi · smaller file');assert layout.apply(False)
-            result=[];service.launch('library_preview',result.append,model=service.model);settle()
-            preview=ExportPreview(service,result[0],deepcopy(service.model));preview.show();settle();preview.approve();app.processEvents()
+            layout.fields['image_quality'].setCurrentText('150 dpi · smaller file')
+            layout.show();layout.preview();settle()
+            assert layout.preview_dialog.approve_button.isEnabled()
+            layout.preview_dialog.approve_button.click();app.processEvents()
+            assert service.approved_model is None
+            assert layout.apply() and service.approved_model == service.model
             service.export(root/'service.pdf');settle();assert (root/'service.pdf').exists()
-            layout.reject();service.save_project(root/'service.pcset');settle()
+            service.save_project(root/'service.pcset');settle()
             checks.append('Final layout: cover, contents, odd starts and explicit quality approval')
             join=shell.open_tool('join');join.add_paths([str(source),str(second)]);settle()
             join.export(root/'joined.pdf');settle()
