@@ -14,22 +14,10 @@ import pymupdf
 from pypdf import PdfReader
 from pypdf.generic import ByteStringObject, TextStringObject
 
-from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES, _signed, encrypted, sha256 as digest
+from .core import CleanerError, MAX_FILE_BYTES, MAX_PAGES, encrypted, sha256 as digest
 from .import_prepare import checked_bytes, import_snapshot
 from .pdf_layout import at_origin, origin_view
-
-
-def _empty_acroform(data):
-    """Some PDF writers leave an empty field list even on ordinary pages."""
-    with PdfReader(io.BytesIO(data)) as reader:
-        form = reader.trailer['/Root']['/AcroForm']
-        # Default appearance and resources alone do not create fields.
-        # XFA can carry data without fields. Check page widgets separately.
-        return (isinstance(form, dict)
-                and form.keys() <= {'/Fields', '/DA', '/DR'}
-                and '/Fields' in form and form['/Fields'] == []
-                and ('/DA' not in form or isinstance(form['/DA'], (TextStringObject, ByteStringObject)))
-                and ('/DR' not in form or isinstance(form['/DR'], dict)))
+from .pdf_features import LABELS, State, detect_features
 
 
 def open_source(path, expected=None, *, snapshot=None):
@@ -47,24 +35,13 @@ def open_source(path, expected=None, *, snapshot=None):
             raise CleanerError("Encrypted PDFs are not supported by Join / Split.")
         if not 0 < len(doc) <= MAX_PAGES:
             raise CleanerError(f"Accepts 1–{MAX_PAGES} pages per source.")
-        if _signed(doc):
-            raise CleanerError("PDFs with signatures or signature fields are not supported.")
-        catalog = doc.pdf_catalog()
-        if doc.xref_get_key(catalog, 'AcroForm')[0] != 'null' and not _empty_acroform(data):
-            raise CleanerError("Interactive forms are not supported by Join / Split.")
-        unsupported = [('OCProperties', 'layers'), ('StructTreeRoot', 'tagged content'),
-                       ('Collection', 'portfolios'),
-                       ('AF', 'associated files'), ('Names/JavaScript', 'document scripts')]
-        for key, label in unsupported:
-            if doc.xref_get_key(catalog, key)[0] != 'null':
-                raise CleanerError(f"This PDF contains {label}; Join / Split cannot preserve these yet.")
-        if doc.embfile_count() or doc.xref_get_key(catalog, 'Names/EmbeddedFiles')[0] != 'null':
-            raise CleanerError("PDF attachments are not supported by Join / Split.")
+        for feature, state in detect_features(doc).items():
+            label = LABELS[feature]
+            if state == State.UNKNOWN:
+                raise CleanerError(f"Cannot verify whether this PDF contains {label}. Import stopped to avoid losing data.")
+            if state == State.ACTIVE:
+                raise CleanerError(f"This PDF contains {label} that cannot be preserved during export.")
         for page in doc:
-            if page.first_widget:
-                raise CleanerError("Interactive forms are not supported.")
-            if any(a.type[0] == pymupdf.PDF_ANNOT_FILE_ATTACHMENT for a in (page.annots() or [])):
-                raise CleanerError("Page attachments are not supported.")
             if any(link['kind'] == pymupdf.LINK_NAMED for link in page.get_links()):
                 raise CleanerError("Named actions are not supported by Join / Split.")
         return doc, data

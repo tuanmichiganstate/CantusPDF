@@ -246,10 +246,17 @@ If export stops with an error, this list is available even for a single saved fi
 If you cancel the transfer or the source has changed, the tool keeps your list
 and selection so you can try again.
 
-Music imports and Join/Split accept a PDF with an empty form placeholder
-(`/Fields []` with optional default appearance `/DA` and resources `/DR`
-in `/AcroForm`) if no page has a form widget.
-Interactive forms, XFA and signed PDFs remain unsupported.
+Music imports and Join/Split accept verified empty lists of attachments,
+associated files, scripts, layers and structure elements. Empty forms can
+include default appearance and resources, `/NeedAppearances false`,
+`/SigFlags 0` and `/CO []`. A page widget or other live data still blocks
+import. Interactive forms, XFA and signed PDFs remain unsupported.
+
+The CLI `--inspect` report lists each feature as `empty` (absent or verified
+empty), `active` or `unknown`. If Cantus cannot verify a feature, it stops
+assembly and music import. Prepare and Batch refuse edits when signatures or
+signature fields are present or cannot be ruled out. These checks detect
+signature data without verifying the signer's identity.
 
 When you add encrypted PDFs to PDF notes, Service collection, Join or Split,
 review the list in the prompt. Choose **Prepare copies** only if you have

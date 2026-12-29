@@ -60,9 +60,13 @@ The UI uses PySide6 Essentials. `qt_app.py` owns persistent workspace tabs, shar
   copy hashes on export and Notes handoff. Reject signed or unsupported PDFs.
   Verify input hashes, page order, geometry, text and rendered content before export.
   The 100 MB and 300-page limits apply per file and to the combined Join input.
-  Inert AcroForm placeholders require an empty field list and may contain
-  only default appearance (/DA) and resources (/DR) alongside it.
-  Keep the independent page widget and signature checks for all sources.
+  Use pdf_features.detect_features on the authenticated document. Assembly
+  and music imports require empty states. Prepare and Batch require the
+  signature state to be empty. The legacy signature boolean includes unknowns.
+  Inert AcroForm placeholders require an empty field list. Allow only default
+  appearance and resources, false NeedAppearances, zero SigFlags and empty CO.
+  Check page widgets and attachments even when the catalog lists are empty.
+  Ignore disconnected unsigned fields only when no signature data remains.
   Preserve page transparency groups and their color spaces when copying
   pages. Keep the pixel comparison exact for both assembly and music exports.
 - Keep the previous Split plan until a replacement passes inspection. Store part

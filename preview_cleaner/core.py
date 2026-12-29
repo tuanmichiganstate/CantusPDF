@@ -20,6 +20,7 @@ import pymupdf
 from pypdf.generic import ArrayObject, ByteStringObject, TextStringObject, read_object
 
 from . import __version__
+from .pdf_features import State, detect_features
 
 MAX_FILE_BYTES = 100 * 1024 * 1024
 MAX_PAGES = 300
@@ -283,23 +284,6 @@ def text_fingerprint(page: pymupdf.Page, target: str, omit_candidates: bool = Fa
     return signature, candidates
 
 
-def _signed(doc: pymupdf.Document) -> bool:
-    """Detect signatures and unsigned signature fields even without SigFlags."""
-    if doc.get_sigflags() > 0:
-        return True
-    for xref in range(1, doc.xref_length()):
-        try:
-            # SigFlags is optional, and an unsigned field has no ByteRange.
-            # Scanning parent field objects also covers inherited /FT values.
-            if doc.xref_get_key(xref, "FT") == ("name", "/Sig"):
-                return True
-            if doc.xref_get_key(xref, "ByteRange")[0] != "null":
-                return True
-        except Exception:
-            continue
-    return False
-
-
 def validate_target(target: str) -> str:
     if not re.fullmatch(r"[A-Za-z][A-Za-z 0-9_-]{0,39}", target):
         raise CleanerError("Use an ASCII watermark label of 1-40 characters, such as Preview.")
@@ -315,13 +299,16 @@ def printing_allowed(doc: pymupdf.Document) -> bool:
 def analyze(data: bytes, target: str = "Preview", password: str = "") -> dict[str, Any]:
     target = validate_target(target)
     with open_pdf(data, password) as doc:
+        features = detect_features(doc)
         pages = []
         for page in doc:
             _, candidates = text_fingerprint(page, target)
             pages.append({"page": page.number + 1, "visible_candidates": candidates})
         return {
             "page_count": len(doc), "input_sha256": sha256(data), "target": target,
-            "signed_or_signature_fields": _signed(doc), "pages": pages,
+            # Keep the legacy boolean conservative for callers without tri-state support.
+            "signed_or_signature_fields": features["signatures"] != State.EMPTY,
+            "features": features, "pages": pages,
             "printing_allowed": printing_allowed(doc),
             "visible_candidate_count": sum(len(p["visible_candidates"]) for p in pages),
             "note": "A visual candidate is not a guarantee of a supported removable text object.",
@@ -347,7 +334,10 @@ def clean(data: bytes, target: str = "Preview", password: str = "", *,
     rows: list[PageResult] = []
     expected: list[Any] = []
     with open_pdf(data, password) as doc:
-        if _signed(doc):
+        signatures = detect_features(doc)["signatures"]
+        if signatures == State.UNKNOWN:
+            raise CleanerError("Cannot verify whether this PDF has signatures or signature fields. Editing stopped.")
+        if signatures == State.ACTIVE:
             raise CleanerError("Signed PDFs / PDFs with signature fields are not edited by this prototype.")
         original_permissions = doc.permissions
         original_encryption = doc.metadata.get("encryption")
